@@ -35,3 +35,4 @@ __pycache__/
 !/docs/weekly_maintenance_runbook.md
 !/docs/espn_playoff_seeding_faq.md
 /logs/
+/scripts/playoff_race/data/
