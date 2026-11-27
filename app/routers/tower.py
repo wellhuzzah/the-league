@@ -165,7 +165,7 @@ _daily_memo = {}   # one entry: {date: questions}, in front of tower_daily
 async def daily_round(db, seed: date):
 	"""
 	The daily round for a UTC date, identical for everyone all day: across API restarts and the
-	Thursday import too, because the first request of the day stores it in tower_daily and every later
+	Tuesday and Thursday imports too, because the first request of the day stores it in tower_daily and every later
 	one reads that row. Concurrent first requests both generate; ON CONFLICT DO NOTHING keeps the first
 	insert and both serve the row read back.
 	"""

@@ -1,12 +1,15 @@
 # Weekly maintenance runbook
 
-`weekly_maintenance.py` runs every Thursday at 07:00 Eastern standard time, 08:00 during daylight
-saving time (Task Scheduler: *Rockwood Weekly Maintenance*; the trigger is pinned to UTC−5, 12:00Z,
-and is deliberately left that way).
+`weekly_maintenance.py` runs every Tuesday and Thursday at 05:00 Eastern standard time, 06:00 during
+daylight saving time (Task Scheduler: *Rockwood Weekly Maintenance*; the trigger is pinned to UTC−5,
+10:00Z, and is deliberately left that way). Both runs are the same full run. Tuesday imports the week
+that ended Monday night (ESPN finalizes it around 3am Eastern). Thursday picks up the waiver claims
+processed Wednesday between 07:00Z and 09:00Z, plus that week's stat corrections, and it imports the
+week if Tuesday's run couldn't. The importers upsert, so a step with nothing new just logs `(+0)`.
 Each run writes one line per step to `weekly_maintenance.log`; the full output of every dry and
 live run is in `maintenance_output/<time>_<step>_<dry|live|run>.txt`. Start there.
 
-A tripped guardrail writes **nothing** for that step. The next Thursday re-checks from scratch,
+A tripped guardrail writes **nothing** for that step. The next run re-checks from scratch,
 so a one-off ESPN hiccup usually clears itself. If it doesn't, investigate with the rows below.
 
 ## Re-running by hand
@@ -148,7 +151,7 @@ output; `app/playoffs.py` (`status_tag`) treats any type other than `UNKNOWN` an
 
 ## Backup step (`nightly_backup.py --push`)
 
-Runs every week, in or out of season, after the imports: a fresh dump, then a redacted plain-SQL copy
+Runs every time, in or out of season, after the imports: a fresh dump, then a redacted plain-SQL copy
 committed to `rockwood-archive` as `db/rockwood.sql`, plus a mirror of `docs\` as `docs/` (committed only
 when something changed). The nightly task (*Rockwood Nightly Backup*, 03:30) does the same without the
 push, and also copies `docs\` to `D:\Backup\rockwood\docs`. Details: `logs\nightly_backup.log`.
@@ -172,7 +175,9 @@ doesn't own on PG 16, so the function (owned by `postgres`, SECURITY DEFINER) do
 `NOTIFY_WEBHOOK_URL` gets a message when a step fails or when no run has fully succeeded in 8 days, and a
 one-line heads-up when a clean run lets through a newly imported empty slot or a new trade's FAAB.
 `HEALTHCHECK_URL` is pinged every run (`/fail` on failure), so its own schedule alerts you if the
-task stops running altogether. Messages contain the run's log lines with every `.env` value redacted.
+task stops running altogether. Its schedule should expect both runs (a Tuesday and Thursday cron), or
+the Thursday pings alone keep it green. The 8-day stale alert only fires when both runs have stopped
+or failed. Messages contain the run's log lines with every `.env` value redacted.
 
 ## Tests
 

@@ -1,7 +1,7 @@
 #!/usr/bin/env python
 """
 nightly_backup.py - database backup and housekeeping, run nightly by Task Scheduler
-(Rockwood Nightly Backup) and weekly with --push by weekly_maintenance.py.
+(Rockwood Nightly Backup) and twice a week (Tuesday, Thursday) with --push by weekly_maintenance.py.
 
 Steps, each independent (a failure is reported and the next step still runs):
 	dump      pg_dump -Fc as rockwood_backup (BACKUP_DATABASE_URL) to DUMP_DIR/rockwood_YYYYMMDD.dump.
@@ -26,7 +26,7 @@ Steps, each independent (a failure is reported and the next step still runs):
 Failure alert: NOTIFY_WEBHOOK_URL (the Discord hook weekly_maintenance uses) gets the failed steps.
 BACKUP_HEALTHCHECK_URL (optional, a separate daily healthchecks.io check) is pinged on success and
 /fail on failure; when it is unset a WARN line is logged and the run carries on. HEALTHCHECK_URL is
-weekly_maintenance's weekly check and is never pinged here. A missing, unreachable or failing alert
+weekly_maintenance's own check and is never pinged here. A missing, unreachable or failing alert
 never changes the exit code.
 
 One line per run goes to logs/nightly_backup.log. Exit code: sum of 1 dump, 2 espn_raw, 4 logs, 8 push,

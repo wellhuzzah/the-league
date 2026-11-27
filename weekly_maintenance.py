@@ -1,6 +1,8 @@
 #!/usr/bin/env python
 """
-weekly_maintenance.py - weekly ESPN upkeep, run by Task Scheduler on Thursday mornings.
+weekly_maintenance.py - ESPN upkeep, run by Task Scheduler on Tuesday and Thursday mornings (10:00Z).
+Both runs are the same full run: Tuesday gets the week that ended Monday night, Thursday the waivers
+processed Wednesday plus any stat corrections. The importers upsert, so a step with nothing new logs (+0).
 
 Steps, in order, each independent (a failure is logged and the next step still runs):
 	feed     activity_feed_archive.py (snapshot + D: copy + GitHub push)
@@ -100,7 +102,7 @@ FEED_TRADE_FAAB = 290          # FAAB in a completed trade: from = sender, to = 
 FAAB_ADJUSTMENTS = os.path.join(HERE, "faab_adjustments.json")   # trades the feed doesn't show; see the runbook
 
 LAST_SUCCESS = os.path.join(HERE, "weekly_maintenance.last_success")
-STALE_DAYS = 8                 # weekly task: more than this since a clean run means it stopped
+STALE_DAYS = 8                 # runs Tue + Thu: more than this since a clean run means both stopped
 RUN_LINES = []                 # this run's log lines, for the notification
 HEADS_UP = []                  # events let through for the first time this run, for a one-line post
 
