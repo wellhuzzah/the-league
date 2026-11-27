@@ -1,0 +1,66 @@
+$ playoff_status_import.py --season 2026 --dry-run
+exit=0
+
+=== Playoff status import, seasons 2026, DRY RUN (no DB writes) ===
+[2026] through week 11: 14 teams | clinch {'UNKNOWN': 9, 'ELIMINATED': 1, 'PLAYOFFS': 2, 'PLAYOFFS_BYE': 2} | settings {'playoff_teams': 9, 'reg_season_weeks': 13, 'reseed': True} | replaces 14 stored rows
+  seed  1 team  13 PLAYOFFS_BYE  1.000
+  seed  2 team  12 PLAYOFFS      1.000
+  seed  3 team  14 PLAYOFFS_BYE  1.000
+  seed  4 team   5 PLAYOFFS      1.000
+  seed  5 team  10 UNKNOWN       0.979
+  seed  6 team   9 UNKNOWN       0.978
+  seed  7 team   1 UNKNOWN       0.636
+  seed  8 team   6 UNKNOWN       0.686
+  seed  9 team   7 UNKNOWN       0.550
+  seed 10 team   8 UNKNOWN       0.444
+  seed 11 team   4 UNKNOWN       0.134
+  seed 12 team   2 UNKNOWN       0.216
+  seed 13 team  11 UNKNOWN       0.376
+  seed 14 team   3 ELIMINATED    0.000
+
+=== SUMMARY ===
+{
+  "seasons": {
+    "2026": {
+      "teams": 14,
+      "mapped_teams": 14,
+      "through_week": 11,
+      "seeds": [
+        1,
+        2,
+        3,
+        4,
+        5,
+        6,
+        7,
+        8,
+        9,
+        10,
+        11,
+        12,
+        13,
+        14
+      ],
+      "clinch": {
+        "UNKNOWN": 9,
+        "ELIMINATED": 1,
+        "PLAYOFFS": 2,
+        "PLAYOFFS_BYE": 2
+      },
+      "settings": {
+        "playoff_teams": 9,
+        "reg_season_weeks": 13,
+        "reseed": true
+      },
+      "stored_latest_week": 11,
+      "replace": 14
+    }
+  }
+}
+
+No warnings.
+
+
+(DRY RUN: nothing was written to the database.)
+
+--- stderr ---

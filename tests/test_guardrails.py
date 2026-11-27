@@ -385,6 +385,56 @@ class Teams(unittest.TestCase):
 
 
 # --------------------------------------------------------------------------- #
+# standings (playoff_status_import.py)
+# --------------------------------------------------------------------------- #
+class Standings(unittest.TestCase):
+	@classmethod
+	def setUpClass(cls):
+		code, cls.out = captured("20261127T000000Z_standings_dry.txt")
+		assert code == 0 and '"through_week": 11,' in cls.out, "11-27 standings fixture changed"
+
+	def test_1127_passes(self):
+		problems, info = wm.check_standings(self.out, 2026, 14, None)
+		self.assertEqual(problems, [])
+		self.assertEqual((info["teams"], info["week"], info["clinched"], info["eliminated"], info["playoff_teams"],
+		                  info["warnings"]), (14, 11, 4, 1, 9, 0))
+
+	def test_same_week_again_passes(self):
+		self.assertEqual(wm.check_standings(self.out, 2026, 14, 11)[0], [])
+
+	def test_going_back_a_week_fails(self):
+		self.assertEqual(wm.check_standings(self.out, 2026, 14, 12)[0],
+		                 ["through week 11, but week 12 is already stored"])
+
+	def test_team_count_change_fails(self):
+		self.assertEqual(wm.check_standings(self.out, 2026, 12, None)[0], ["14 teams, expected 12"])
+
+	def test_duplicate_seed_fails(self):
+		out = swap(self.out, '        13,\n        14\n      ],', '        13,\n        13\n      ],')
+		self.assertEqual(len(wm.check_standings(out, 2026, 14, None)[0]), 1)
+		self.assertIn("seeds are not 1-14", wm.check_standings(out, 2026, 14, None)[0][0])
+
+	def test_settings_changes_fail(self):
+		out = swap(self.out, '"reseed": true', '"reseed": false')
+		out = swap(out, '"reg_season_weeks": 13,', '"reg_season_weeks": 14,')
+		self.assertEqual(wm.check_standings(out, 2026, 14, None)[0],
+		                 ["14 regular-season weeks, expected 13", "playoffs no longer reseed each round (the bracket assumes they do)"])
+
+	def test_new_clinch_type_is_a_warning_not_fatal(self):
+		out = swap(self.out, "No warnings.\n", "=== WARNINGS (1) ===\n  - ESPN team 4: clinch type 'DIVISION' not seen before (stored as sent)\n")
+		problems, info = wm.check_standings(out, 2026, 14, None)
+		self.assertEqual((problems, info["warnings"]), ([], 1))
+
+	def test_wrong_season_is_unreadable(self):
+		with self.assertRaisesRegex(wm.Unreadable, "summary"):
+			wm.check_standings(self.out, 2025, 14, None)
+
+	def test_missing_warnings_line_is_unreadable(self):
+		with self.assertRaisesRegex(wm.Unreadable, "warnings"):
+			wm.check_standings(swap(self.out, "No warnings.\n", ""), 2026, 14, None)
+
+
+# --------------------------------------------------------------------------- #
 # heads-up post and "new since the last ok run"
 # --------------------------------------------------------------------------- #
 class HeadsUp(unittest.TestCase):

@@ -8,6 +8,8 @@ Steps, in order, each independent (a failure is logged and the next step still r
 	waivers  espn_transactions_import.py --season S (transactions, transaction_items)
 	teams    nfl_team_import.py --season S          (player_team_weeks, nfl_teams, players; reads
 	         the ESPN archive the scores step just wrote, plus nflverse's weekly rosters)
+	standings playoff_status_import.py --season S  (playoff_status, playoff_settings: ESPN's seeds,
+	         clinch status and playoff odds after the latest completed week)
 	backup   nightly_backup.py --push   (fresh pg_dump; redacted SQL copy to rockwood-archive)
 	analyze  SELECT rockwood_analyze()  (planner statistics; the function runs ANALYZE as its
 	         owner, postgres, since rockwood_writer can't ANALYZE tables it doesn't own on PG 16)
@@ -20,7 +22,8 @@ log line, and a new one gets a one-line heads-up post):
 	scores   an empty starting slot (fewer than 9 starters) whose points still add up to ESPN's
 	waivers  FAAB moved in a completed trade: the archived activity feed (type 290 messages) plus
 	         faab_adjustments.json must explain ESPN's spent budget exactly, for every team
-The checks themselves are pure functions (check_scores, check_waivers, check_teams), tested offline
+The checks themselves are pure functions (check_scores, check_waivers, check_teams,
+check_standings), tested offline
 by tests/test_guardrails.py.
 
 Outside the season (February-August) the imports are skipped; the feed step keeps running until
@@ -30,7 +33,7 @@ One line per step per run goes to weekly_maintenance.log (gitignored). Each step
 kept in maintenance_output/ (gitignored) for when a guardrail trips.
 
 Exit code: 0 if every step passed or was skipped; otherwise the sum of 1 (feed), 2 (scores),
-4 (waivers), 8 (backup), 16 (analyze), 32 (teams) for the steps that failed.
+4 (waivers), 8 (backup), 16 (analyze), 32 (teams), 64 (standings) for the steps that failed.
 
 Notifications (optional, set in .env; nothing is sent when unset):
 	NOTIFY_WEBHOOK_URL  Discord or Slack incoming webhook (or an ntfy topic URL). Posted when a
@@ -73,7 +76,7 @@ from espn_raw import RAW_DIR, load_archived  # noqa: E402
 PYTHON = sys.executable
 LOG = os.path.join(HERE, "weekly_maintenance.log")
 OUTPUT_DIR = os.path.join(HERE, "maintenance_output")
-STEP_BITS = {"feed": 1, "scores": 2, "waivers": 4, "backup": 8, "analyze": 16, "teams": 32}
+STEP_BITS = {"feed": 1, "scores": 2, "waivers": 4, "backup": 8, "analyze": 16, "teams": 32, "standings": 64}
 
 REG_SEASON_WEEKS = 13          # weeks 14+ are playoffs (matches espn_import.py)
 STARTERS_PER_TEAM = 9
@@ -476,6 +479,40 @@ def check_teams(out, season):
 	                  "change": f"+{s['insert']} ~{s['update']} -{deletes}"}
 
 
+def check_standings(out, season, teams, stored_week):
+	"""(problems, info) for a playoff_status_import.py dry run of one season. teams: the season's
+	espn_team_map count; stored_week: the latest stored through_week (None before the first run).
+	A clinch type never seen before is a warning, not fatal: it is stored as sent, and the Season
+	page shows no tag for it until app/routers/seasons.py learns it."""
+	try:
+		summary = json.loads(out.split("=== SUMMARY ===", 1)[1].split("\n\n", 1)[0])
+		s = summary["seasons"][str(season)]
+		n, week, seeds, settings, clinch = s["teams"], s["through_week"], s["seeds"], s["settings"], s["clinch"]
+	except (IndexError, ValueError, KeyError, TypeError):
+		raise Unreadable("could not read the dry run summary")
+	m = re.search(r"^=== WARNINGS \((\d+)\) ===$", out, re.M)
+	warnings = int(m.group(1)) if m else 0
+	if not m and "\nNo warnings." not in out:
+		raise Unreadable("could not read the dry run warnings")
+
+	problems = []
+	if n != teams:
+		problems.append(f"{n} teams, expected {teams}")
+	if seeds != list(range(1, n + 1)):
+		problems.append(f"seeds are not 1-{n}: {seeds}")
+	if stored_week is not None and week < stored_week:
+		problems.append(f"through week {week}, but week {stored_week} is already stored")
+	if settings.get("reg_season_weeks") != REG_SEASON_WEEKS:
+		problems.append(f"{settings.get('reg_season_weeks')} regular-season weeks, expected {REG_SEASON_WEEKS}")
+	if settings.get("reseed") is not True:
+		problems.append("playoffs no longer reseed each round (the bracket assumes they do)")
+	if not 2 <= (settings.get("playoff_teams") or 0) <= n:
+		problems.append(f"{settings.get('playoff_teams')} playoff teams of {n}")
+	clinched = sum(v for k, v in clinch.items() if k not in ("UNKNOWN", "ELIMINATED", "null"))
+	return problems, {"teams": n, "week": week, "clinched": clinched, "eliminated": clinch.get("ELIMINATED", 0),
+	                  "playoff_teams": settings.get("playoff_teams"), "warnings": warnings}
+
+
 # --------------------------------------------------------------------------- #
 # steps
 # --------------------------------------------------------------------------- #
@@ -608,6 +645,36 @@ def step_teams(season, accept):
 	return True
 
 
+def step_standings(season, accept):
+	teams = query("SELECT COUNT(*) n FROM espn_team_map WHERE season = $1", season)[0]["n"]
+	stored_week = query("SELECT MAX(through_week) wk FROM playoff_status WHERE season = $1", season)[0]["wk"]
+	code, out = run("standings", "dry", ["playoff_status_import.py", "--season", str(season), "--dry-run"])
+	if code:
+		log("standings", "FAIL", f"dry run exit={code} (ESPN or import error): {last_line(out)}")
+		return False
+	try:
+		problems, info = check_standings(out, season, teams, stored_week)
+	except Unreadable as e:
+		log("standings", "FAIL", f"guardrail: {e}; nothing written")
+		return False
+	if guardrail_tripped("standings", problems, accept):
+		return False
+
+	code, out = run("standings", "live", ["playoff_status_import.py", "--season", str(season)])
+	if code:
+		log("standings", "FAIL", f"live run exit={code}: {last_line(out)}")
+		return False
+	after = query("SELECT COUNT(*) n FROM playoff_status WHERE season = $1 AND through_week = $2",
+	              season, info["week"])[0]["n"]
+	if after != info["teams"]:
+		log("standings", "FAIL", f"post-check: {after} rows for week {info['week']} vs {info['teams']} teams")
+		return False
+	log("standings", "ok", f"through wk{info['week']} | {info['teams']} teams, {info['playoff_teams']} make the playoffs | "
+	                       f"clinched {info['clinched']}, eliminated {info['eliminated']}"
+	                       + (f" | {info['warnings']} warnings, see output" if info["warnings"] else ""))
+	return True
+
+
 def step_backup():
 	code, out = run("backup", "run", ["nightly_backup.py", "--push"])
 	if code:
@@ -678,7 +745,7 @@ def notify(failed, stale_days):
 
 def main():
 	ap = argparse.ArgumentParser(description="Weekly ESPN upkeep (feed snapshot, score and waiver imports).")
-	ap.add_argument("--accept-diffs", action="append", default=[], choices=["scores", "waivers", "teams"],
+	ap.add_argument("--accept-diffs", action="append", default=[], choices=["scores", "waivers", "teams", "standings"],
 	                help="interactive only: allow overriding tripped guardrails for this step")
 	accept = set(ap.parse_args().accept_diffs)
 
@@ -689,11 +756,10 @@ def main():
 	steps = [("feed", lambda: step_feed(season, today))]
 	if in_season(today, season):
 		steps += [("scores", lambda: step_scores(season, accept)), ("waivers", lambda: step_waivers(season, accept)),
-		          ("teams", lambda: step_teams(season, accept))]
+		          ("teams", lambda: step_teams(season, accept)), ("standings", lambda: step_standings(season, accept))]
 	else:
-		log("scores", "skip", f"off-season ({season} season)")
-		log("waivers", "skip", f"off-season ({season} season)")
-		log("teams", "skip", f"off-season ({season} season)")
+		for step in ("scores", "waivers", "teams", "standings"):
+			log(step, "skip", f"off-season ({season} season)")
 	steps += [("backup", step_backup), ("analyze", step_analyze)]    # analyze stays last
 	for name, fn in steps:
 		try:

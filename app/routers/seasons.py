@@ -1,6 +1,9 @@
+from collections import defaultdict
+
 from fastapi import APIRouter, HTTPException
 from app.database import concurrently, get_pool
 from app.nfl import season_teams
+from app.playoffs import PROJECTION_FROM_WEEK, build_bracket, play_in_seeds, status_tag
 from app.routers.teams import win_pct
 
 router = APIRouter(
@@ -263,18 +266,91 @@ async def top_scorer(db, year):
     return (await season_teams([scorer], db, season=year))[0]
 
 
+# ESPN's latest playoff picture for a season (app/playoffs.py), [] when none is stored
+PLAYOFF_STATUS = """
+    SELECT ps.team_id, ps.through_week, ps.playoff_seed, ps.clinch, ps.playoff_pct,
+           st.playoff_teams, st.reg_season_weeks
+    FROM playoff_status ps
+    JOIN playoff_settings st ON st.season = ps.season
+    WHERE ps.season = $1
+      AND ps.through_week = (SELECT max(through_week) FROM playoff_status WHERE season = $1)
+    ORDER BY ps.playoff_seed
+"""
+
+
+async def playoff_status(db, year):
+    """{team_id: playoff entry} for a season's standings rows: seed, the standings tag ('in', 'out',
+    'play_in' or None; app/playoffs.py), ESPN's clinch type and playoff odds (both None for a season
+    fetched after it ended) and the week it is after."""
+    rows = await db.fetch(PLAYOFF_STATUS, year)
+    play_in = play_in_seeds(rows[0]["playoff_teams"]) if rows else set()
+    return {
+        r["team_id"]: {
+            "seed":         r["playoff_seed"],
+            "tag":          status_tag(r["clinch"], r["playoff_seed"], play_in),
+            "clinch":       r["clinch"],
+            "playoff_pct":  None if r["playoff_pct"] is None else float(r["playoff_pct"]),
+            "through_week": r["through_week"],
+        }
+        for r in rows
+    }
+
+
 @router.get("/{year}")
 async def get_season(year: int):
     """Everything the Season page shows, in one call: standings, every team's weekly scores, the
     luck table and the top scorer. A part with no data is [] (or null for top_scorer); 404 only
-    when the season has nothing at all."""
-    standings, weekly, luck, scorer = await concurrently(
+    when the season has nothing at all. Each standings row carries playoff: ESPN's latest playoff
+    picture for that team (playoff_status), or null when none is stored."""
+    standings, weekly, luck, scorer, playoff = await concurrently(
         lambda db: season_standings(db, year),
         lambda db: weekly_scores(db, year),
         lambda db: season_luck(db, year),
         lambda db: top_scorer(db, year),
+        lambda db: playoff_status(db, year),
     )
     if not (standings or weekly or luck or scorer):
         raise HTTPException(status_code=404, detail="Season not found")
+    standings = [{**row, "playoff": playoff.get(row["team_id"])} for row in standings]
     return {"season": year, "standings": standings, "weekly_scores": weekly, "luck": luck,
             "top_scorer": scorer}
+
+
+def record_text(row):
+    return f"{row['wins']}-{row['losses']}" + (f"-{row['draws']}" if row["draws"] else "")
+
+
+@router.get("/{year}/bracket")
+async def get_bracket(year: int):
+    """The winners bracket (app/playoffs.py). mode: 'none' (no playoff picture stored), 'too_soon'
+    (fewer than from_week regular-season weeks done; no rounds), 'projected' (from ESPN's current
+    seeds) or 'playoffs' (the regular season is over: final seeds, and every round played so far
+    from the stored games). A slot with a team carries its owner and regular-season record."""
+    async with (await get_pool()).acquire() as db:
+        status = await db.fetch(PLAYOFF_STATUS, year)
+        out = {"season": year, "mode": "none", "through_week": None, "from_week": PROJECTION_FROM_WEEK,
+               "playoff_teams": None, "first_week": None, "rounds": []}
+        if not status:
+            return out
+        week, n, reg = status[0]["through_week"], status[0]["playoff_teams"], status[0]["reg_season_weeks"]
+        out.update(through_week=week, playoff_teams=n, first_week=reg + 1)
+        if week < PROJECTION_FROM_WEEK:
+            return {**out, "mode": "too_soon"}
+        teams = {r["team_id"]: r for r in await season_standings(db, year)}
+        played = defaultdict(list)
+        for g in await db.fetch("""
+            SELECT week, home_team_id, away_team_id, home_score, away_score, winner_team_id
+            FROM matchups
+            WHERE season = $1 AND playoff_tier = 'WINNERS_BRACKET' AND winner_team_id IS NOT NULL
+            ORDER BY week, id
+        """, year):
+            played[g["week"]].append((g["home_team_id"], g["away_team_id"], g["home_score"], g["away_score"],
+                                      g["winner_team_id"]))
+    rounds = build_bracket([r["team_id"] for r in status], n, reg + 1, played)
+    for r in rounds:
+        for game in r["games"]:
+            for s in game["slots"]:
+                if "team_id" in s:
+                    t = teams.get(s["team_id"])
+                    s.update(owner=t["owner"] if t else None, record=record_text(t) if t else None)
+    return {**out, "mode": "playoffs" if week >= reg else "projected", "rounds": rounds}

@@ -323,3 +323,39 @@ CREATE TABLE players (
 GRANT INSERT, UPDATE, DELETE ON nfl_teams, player_team_weeks, players TO rockwood_writer;
 
 COMMIT;
+
+-- ===========================================================================
+-- 12. Playoff picture: playoff_status, playoff_settings   (2026-11-27)
+-- ===========================================================================
+-- ESPN's seed, clinch status and simulated playoff odds per team per completed regular-season week,
+-- and the season's playoff format. playoff_status_import.py fills both (rockwood_writer) from ESPN's
+-- mTeam + mStandings + mSettings views; the weekly job's standings step runs it. The Season page's
+-- standings tags and playoff bracket read them (app/routers/seasons.py). clinch and playoff_pct are
+-- NULL for a season fetched after it ended: ESPN keeps only the final seeds.
+-- Applied by scripts\playoff_status.sql. Undo: scripts\rollback_playoff_status.sql.
+
+BEGIN;
+
+CREATE TABLE playoff_status (
+	season        SMALLINT     NOT NULL,
+	through_week  SMALLINT     NOT NULL,
+	team_id       INTEGER      NOT NULL REFERENCES teams,
+	playoff_seed  SMALLINT     NOT NULL,
+	clinch        VARCHAR(24),
+	playoff_pct   NUMERIC(6,5) CHECK (playoff_pct BETWEEN 0 AND 1),
+	updated_at    TIMESTAMPTZ  NOT NULL DEFAULT now(),
+	PRIMARY KEY (season, through_week, team_id),
+	UNIQUE (season, through_week, playoff_seed)
+);
+
+CREATE TABLE playoff_settings (
+	season            SMALLINT    PRIMARY KEY,
+	playoff_teams     SMALLINT    NOT NULL,
+	reg_season_weeks  SMALLINT    NOT NULL,
+	reseed            BOOLEAN     NOT NULL,
+	updated_at        TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+GRANT INSERT, UPDATE, DELETE ON playoff_status, playoff_settings TO rockwood_writer;
+
+COMMIT;

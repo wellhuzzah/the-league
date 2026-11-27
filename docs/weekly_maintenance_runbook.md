@@ -21,7 +21,7 @@ venv\Scripts\python.exe weekly_maintenance.py --accept-diffs scores  # override,
 venv\Scripts\python.exe nfl_team_import.py --season 2026 --dry-run   # NFL teams, look without writing
 ```
 
-`--accept-diffs` takes `scores`, `waivers` or `teams`.
+`--accept-diffs` takes `scores`, `waivers`, `teams` or `standings`.
 
 Only use `--accept-diffs <step>` once you know why the guardrail tripped and that ESPN is right.
 It shows the problems and needs `ACCEPT` typed; the override is logged as a `warn` line. It is
@@ -125,6 +125,27 @@ failed nflverse download (the saved copy is used), or an ESPN id nflverse gives 
 Rebuild everything (after changing the rules): `venv\Scripts\python.exe nfl_team_import.py --all`
 (dry run first with `--dry-run`).
 
+## Standings step (`playoff_status_import.py`)
+
+Runs after the teams step, in season only. One ESPN call (views `mTeam`, `mStandings`, `mSettings`,
+archived as usual) gives each team's seed, clinch type and simulated playoff odds, and the playoff
+format. It replaces that week's rows in `playoff_status` (`through_week` = games every team has played,
+so earlier weeks stay as history) and the season's `playoff_settings`. The Season page's IN / PLAY-IN /
+OUT tags and its Playoffs tab read them. Needs the season's `espn_team_map`, which the scores step writes.
+
+| Guardrail | Meaning | Check |
+|---|---|---|
+| dry run exit | ESPN error, a team missing from `espn_team_map`, teams with different numbers of games played, or a team without a record or seed | Last lines of the `standings_dry` output. Different games played = run mid-week; wait for the week to finish. |
+| could not read the dry run summary / warnings | Importer output changed shape, or the season isn't in it | Was `playoff_status_import.py` edited? |
+| N teams, expected M | ESPN's team count differs from `espn_team_map` | A team added or removed? |
+| seeds are not 1-N | ESPN sent duplicate or missing seeds | A partial response; retry. |
+| through week N, but week M is already stored | ESPN's records went backwards | ESPN re-scoring; dry-run again later. |
+| regular-season weeks / no longer reseed / playoff teams | The league's playoff settings changed | `REG_SEASON_WEEKS` (13) and the bracket (`app/playoffs.py`, which assumes reseeding) need updating first. |
+| post-check | Database doesn't match the dry run | Look at the `standings_live` output. |
+
+**Warnings are not fatal**: a clinch type ESPN hasn't sent before is stored as sent and named in the
+output; `app/playoffs.py` (`status_tag`) treats any type other than `UNKNOWN` and `ELIMINATED` as IN.
+
 ## Backup step (`nightly_backup.py --push`)
 
 Runs every week, in or out of season, after the imports: a fresh dump, then a redacted plain-SQL copy
@@ -155,7 +176,8 @@ task stops running altogether. Messages contain the run's log lines with every `
 
 ## Tests
 
-`venv\Scripts\python.exe -B -m unittest discover -s tests -v` runs two suites. `test_guardrails.py` replays
+`venv\Scripts\python.exe -B -m unittest discover -s tests -v` runs every suite; `test_bracket.py` checks the
+playoff bracket against 2025's real games, offline. `test_guardrails.py` replays
 captured dry runs through the guardrails offline (no DB, ESPN or notifications). `test_api_smoke.py` needs
 the database: it starts the API from the working tree on a spare port as `rockwood_api` and calls every GET
 route (read-only; skipped if `.env` has no `API_DATABASE_URL`). Run them after any change to `weekly_maintenance.py`, then
