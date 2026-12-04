@@ -28,26 +28,31 @@ assert len(rem) == 7 * (13 - DONE)
 teams = sorted(div)
 
 def seed(wins, extra_h2h):
-    def order(group):
-        groups = defaultdict(list)
-        for t in group: groups[wins[t]].append(t)
-        out = []
-        for w in sorted(groups, reverse=True):
-            g = groups[w]
-            if len(g) == 1: out += g; continue
-            def gp(a, b): return h2h[(a, b)][1] + extra_h2h.get((a, b), (0, 0))[1]
+    """ESPN's H2H_RECORD seeding, one seed at a time: among the teams tied on wins, the best H2H
+    record against the other tied teams takes the seed (valid only if every pair of them played
+    equally often); teams level on H2H are split by PF (not by H2H again among themselves). Then
+    the process starts over with the teams left. Uses the global PF, which callers may replace.
+    Checked against ESPN's 2026 week-12 seeds (a five-team 5-7 tie with a 3-1/3-1 sub-tie)."""
+    def rec(a, b):
+        x = h2h[(a, b)]; e = extra_h2h.get((a, b), (0, 0))
+        return x[0] + e[0], x[1] + e[1]
+    def pick(g):
+        if len(g) == 1: return g[0]
+        counts = {rec(a, b)[1] for a in g for b in g if a < b}
+        if len(counts) == 1 and 0 not in counts:
             def h(t):
                 won = n = 0
                 for o in g:
-                    if o == t: continue
-                    x = h2h[(t, o)]; e = extra_h2h.get((t, o), (0, 0))
-                    won += x[0] + e[0]; n += x[1] + e[1]
-                return won / n if n else 0.5
-            counts = {gp(a, b) for a in g for b in g if a < b}
-            if len(counts) == 1 and 0 not in counts:
-                out += sorted(g, key=lambda t: (h(t), PF[t]), reverse=True)
-            else:
-                out += sorted(g, key=lambda t: PF[t], reverse=True)
+                    if o != t: w_, n_ = rec(t, o); won += w_; n += n_
+                return won / n
+            top = max(h(t) for t in g)
+            g = [t for t in g if h(t) == top]
+        return max(g, key=lambda t: PF[t])
+    def order(group):
+        rest = list(group); out = []
+        while rest:
+            top = max(wins[t] for t in rest)
+            p = pick([t for t in rest if wins[t] == top]); out.append(p); rest.remove(p)
         return out
     winners = order([order([t for t in teams if div[t] == dv])[0] for dv in (0, 1)])
     return winners + order([t for t in teams if t not in winners])
