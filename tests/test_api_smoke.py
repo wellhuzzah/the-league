@@ -26,6 +26,7 @@ import tempfile
 import time
 import unittest
 import urllib.error
+import urllib.parse
 import urllib.request
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -67,6 +68,7 @@ CASES = [
 	("/boxscores/position/{position:path}/summary", "/boxscores/position/D%2FST/summary"),
 	("/players/search", "/players/search?q=Josh%20Allen"),
 	("/players/search", "/players/search?q=Ja%27Marr"),
+	("/players/search", "/players/search?q=McCaffery"),
 	("/players/{espn_player_id}", "/players/3918298"),
 	("/players/{espn_player_id}", "/players/-16033"),
 	("/players/{espn_player_id}", "/players/12549"),
@@ -112,8 +114,9 @@ SHAPES = {
 	'/boxscores/random-player': ("dict", ['appearances', 'avg_points', 'best_game', 'best_game_detail', 'draft', 'espn_player_id', 'nfl_team', 'nfl_team_name', 'player_name', 'position', 'seasons', 'top_owner', 'total_points', 'worst_game']),
 	'/boxscores/position/WR/summary': ("dict", ['bottom_games', 'by_season', 'draft', 'draft_by_season', 'most_drafted', 'most_rostered', 'position', 'scoring', 'top_games']),
 	'/boxscores/position/D%2FST/summary': ("dict", ['bottom_games', 'by_season', 'draft', 'draft_by_season', 'most_drafted', 'most_rostered', 'position', 'scoring', 'top_games']),
-	'/players/search?q=Josh%20Allen': ("dict", ['players', 'query']),
-	'/players/search?q=Ja%27Marr': ("dict", ['players', 'query']),
+	'/players/search?q=Josh%20Allen': ("dict", ['fuzzy', 'players', 'query']),
+	'/players/search?q=Ja%27Marr': ("dict", ['fuzzy', 'players', 'query']),
+	'/players/search?q=McCaffery': ("dict", ['fuzzy', 'players', 'query']),
 	'/players/3918298': ("dict", ['box', 'draft', 'espn_player_id', 'nfl_team', 'nfl_team_name', 'player_name', 'transactions']),
 	'/players/-16033': ("dict", ['box', 'draft', 'espn_player_id', 'nfl_team', 'nfl_team_name', 'player_name', 'transactions']),
 	'/players/12549': ("dict", ['box', 'draft', 'espn_player_id', 'nfl_team', 'nfl_team_name', 'player_name', 'transactions']),
@@ -243,6 +246,33 @@ class ApiSmoke(unittest.TestCase):
 					self.assertEqual(unlinked_players(body)[:5], [], f"{url}: player objects without espn_player_id")
 				problem = shape_problem(body, SHAPES[url])
 				self.assertIsNone(problem, f"{url}: {problem}")
+
+	def test_player_search_spelling(self):
+		# A name containing the search wins, ignoring case, punctuation and spaces; only when none
+		# does, the closest spellings (pg_trgm), flagged fuzzy. (query, fuzzy, first names expected)
+		cases = [
+			("Josh Allen", False, ["Josh Allen"]),
+			("Jamarr Chase", False, ["Ja'Marr Chase"]),
+			("Smith Njigba", False, ["Jaxon Smith-Njigba"]),
+			("TJ Hockenson", False, ["T.J. Hockenson"]),
+			("amon ra", False, ["Amon-Ra St. Brown"]),
+			("McCaffery", True, ["Christian McCaffrey"]),  # Luke: bench only, never found
+			("Hokenson", True, ["T.J. Hockenson"]),
+			("Tyreke Hill", True, ["Tyreek Hill"]),
+			("Gronkowsky", True, ["Rob Gronkowski"]),
+			("Brady Tom", True, ["Tom Brady"]),
+			("Pettigrw", True, ["Brandon Pettigrew"]),
+			("Qwertyuiop", False, []),
+		]
+		for q, fuzzy, first in cases:
+			with self.subTest(q=q):
+				url = self.base + "/players/search?q=" + urllib.parse.quote(q)
+				body = json.load(urllib.request.urlopen(url, timeout=60))
+				names = [p["player_name"] for p in body["players"]]
+				self.assertEqual(body["fuzzy"], fuzzy, names)
+				self.assertEqual(names[:len(first)], first)
+				if fuzzy:
+					self.assertEqual(len(names), len(first), "fuzzy matches beyond the expected")
 
 	def test_tower_questions(self):
 		# Every question carries its options and the two distractors the client removes, in order

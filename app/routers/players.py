@@ -1,7 +1,9 @@
 from fastapi import APIRouter, HTTPException, Query
 from app.database import concurrently, get_pool
 from app.nfl import current_teams
-from app.params import like_escape, search_term
+import re
+
+from app.params import MIN_SEARCH, like_escape, name_key, search_term
 from app.routers.transactions import player_transactions
 
 router = APIRouter(
@@ -10,6 +12,26 @@ router = APIRouter(
 )
 
 SEARCH_LIMIT = 20
+
+# The names a search can find, starters' (box scores) and drafted players', as CTE n. MATERIALIZED
+# keeps the filters on the ~1,300 distinct names: pushed into the union they run per box score
+# row (31k), 50 ms instead of 8.
+SEARCH_NAMES = """
+    WITH n AS MATERIALIZED (
+        SELECT player_name FROM box_scores WHERE is_starter
+        UNION
+        SELECT player_name FROM draft_picks
+    )
+"""
+
+# Fuzzy fallback (pg_trgm, scripts/pg_trgm.sql): word_similarity of the search to the best-matching
+# stretch of a name, both with . and ' removed. Tuned 2026-12-08 on real names: "McCaffery" ->
+# McCaffrey 0.60, "Hokenson" -> T.J. Hockenson 0.58, "Jamar Chase" -> Ja'Marr Chase 0.79; noise
+# such as "Zeke" -> Keke Coutee scores 0.40. Names within FUZZY_MARGIN of the best are kept, so
+# "Tyreke Hill" gives Tyreek Hill (0.60) and not every other Hill (0.42).
+FUZZY_MIN = 0.45
+FUZZY_MARGIN = 0.1
+FUZZY_LIMIT = 8
 
 # NFL teams (player_team_weeks, players, nfl_teams; nfl_team_import.py). No row means unknown:
 # nfl_team and nfl_team_name are then NULL and the site shows nothing.
@@ -32,17 +54,52 @@ LATEST_NAME = """(
 )"""
 
 
+async def matching_names(db, term):
+    """(names, scores): the stored names that contain term, ignoring case, punctuation and spaces
+    ("Jamarr Chase" finds "Ja'Marr Chase"); scores is None. If none does, the names pg_trgm rates
+    closest to it ("McCaffery" finds "Christian McCaffrey"), with scores {name: similarity}."""
+    key = name_key(term)
+    names = [r["player_name"] for r in await db.fetch(f"""
+        {SEARCH_NAMES}
+        SELECT player_name FROM n
+        WHERE player_name ILIKE $1
+           OR ($2::text IS NOT NULL AND regexp_replace(lower(player_name), '[^a-z0-9]', '', 'g') LIKE $2)
+    """, f"%{like_escape(term)}%", f"%{key}%" if len(key) >= MIN_SEARCH else None)]
+    if names:
+        return names, None
+    rows = await db.fetch(f"""
+        {SEARCH_NAMES}
+        SELECT player_name, score FROM (
+            SELECT player_name, word_similarity($1, regexp_replace(player_name, '[.'']', '', 'g')) AS score
+            FROM n
+        ) s
+        WHERE score >= $2
+    """, re.sub(r"[.']", "", term), FUZZY_MIN)
+    if not rows:
+        return [], None
+    best = max(r["score"] for r in rows)
+    scores = {r["player_name"]: r["score"] for r in rows if r["score"] >= best - FUZZY_MARGIN}
+    return list(scores), scores
+
+
 @router.get("/search")
 async def search_players(q: str = Query(...)):
-    """Players whose name contains q (2+ characters; % and _ match literally), one row per ESPN
-    player id, at most 20. Order: by each player's best starting game (points, then date), then
-    players who were only drafted, in draft order. appearances = starts whose name matched,
-    drafted = picks whose name matched; position comes from the first of those; seasons = every
-    season of those starts and picks, ascending (tells same-name players apart). The name shown is
-    the most recent of the player's names that matched (so a search for "Washington" shows
-    "Washington D/ST", not the team's later "Commanders D/ST")."""
+    """Players whose name contains q (2+ characters; % and _ match literally; case, punctuation
+    and spaces ignored, so "Smith Njigba" finds "Jaxon Smith-Njigba"), one row per ESPN player id,
+    at most 20. Order: by each player's best starting game (points, then date), then players who
+    were only drafted, in draft order. appearances = starts whose name matched, drafted = picks
+    whose name matched; position comes from the first of those; seasons = every season of those
+    starts and picks, ascending (tells same-name players apart). The name shown is the most recent
+    of the player's names that matched (so a search for "Washington" shows "Washington D/ST", not
+    the team's later "Commanders D/ST").
+
+    When no name contains q, the players with the closest-spelled names instead (at most 8, closest
+    first, then the order above), and fuzzy is true: the site shows them as "Did you mean?"."""
     term = search_term(q)
     async with (await get_pool()).acquire() as db:
+        names, scores = await matching_names(db, term)
+        if not names:
+            return {"query": q, "fuzzy": False, "players": []}
         rows = await db.fetch("""
             WITH box AS (
                 SELECT bs.espn_player_id, bs.player_name, bs.position, bs.season, bs.week,
@@ -51,7 +108,7 @@ async def search_players(q: str = Query(...)):
                 FROM box_scores bs
                 JOIN teams t ON bs.team_id = t.team_id
                 JOIN matchups m ON bs.matchup_id = m.id
-                WHERE bs.player_name ILIKE $1
+                WHERE bs.player_name = ANY($1::text[])
                   AND bs.is_starter = TRUE
             ),
             draft AS (
@@ -59,7 +116,7 @@ async def search_players(q: str = Query(...)):
                        ROW_NUMBER() OVER (ORDER BY dp.season, dp.overall_pick) AS ord
                 FROM draft_picks dp
                 JOIN teams t ON dp.team_id = t.team_id
-                WHERE dp.player_name ILIKE $1
+                WHERE dp.player_name = ANY($1::text[])
             ),
             latest_name AS (
                 SELECT DISTINCT ON (espn_player_id) espn_player_id, player_name
@@ -101,9 +158,13 @@ async def search_players(q: str = Query(...)):
             JOIN latest_name n ON n.espn_player_id = f.espn_player_id
             JOIN yrs y ON y.espn_player_id = f.espn_player_id
             ORDER BY f.box_ord NULLS LAST, f.draft_ord
-        """, f"%{like_escape(term)}%", SEARCH_LIMIT)
+        """, names, SEARCH_LIMIT)
+    players = [dict(r) for r in rows]
+    if scores:
+        # closest spelling first; sorted() keeps the best-game order among equal scores
+        players = sorted(players, key=lambda p: -scores[p["player_name"]])[:FUZZY_LIMIT]
     # each with the player's NFL team now (app/nfl.py)
-    return {"query": q, "players": await current_teams([dict(r) for r in rows])}
+    return {"query": q, "fuzzy": scores is not None, "players": await current_teams(players)}
 
 
 def box_history(rows, label):

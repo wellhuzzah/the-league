@@ -359,3 +359,14 @@ CREATE TABLE playoff_settings (
 GRANT INSERT, UPDATE, DELETE ON playoff_status, playoff_settings TO rockwood_writer;
 
 COMMIT;
+
+-- ===========================================================================
+-- 13. Fuzzy player search: pg_trgm   (2026-12-08)
+-- ===========================================================================
+-- /players/search (app/routers/players.py) first matches names containing the search, ignoring case,
+-- punctuation and spaces. When none does, it ranks names with pg_trgm's word_similarity() and
+-- returns the closest as fuzzy suggestions ("McCaffery" -> Christian McCaffrey). No index: it scans
+-- about 1,300 distinct names. The functions are EXECUTE to PUBLIC, so rockwood_api needs no grant.
+-- Applied by scripts\pg_trgm.sql. Undo: scripts\rollback_pg_trgm.sql.
+
+CREATE EXTENSION IF NOT EXISTS pg_trgm;

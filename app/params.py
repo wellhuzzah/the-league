@@ -1,3 +1,5 @@
+import re
+
 from fastapi import HTTPException, Query
 
 MAX_LIMIT = 100
@@ -41,6 +43,13 @@ def search_term(name: str) -> str:
     if len(term) < MIN_SEARCH:
         raise HTTPException(status_code=422, detail=f"search needs at least {MIN_SEARCH} characters")
     return term
+
+
+def name_key(text: str) -> str:
+    """text lowercased with everything but a-z and 0-9 removed, so "Ja'Marr", "Jamarr" and
+    "JaMarr" compare equal (as do "Smith-Njigba" / "Smith Njigba" and "T.J." / "TJ"). Matches the
+    SQL regexp_replace(lower(x), '[^a-z0-9]', '', 'g'); every stored player name is ASCII."""
+    return re.sub(r"[^a-z0-9]", "", text.lower())
 
 
 def like_escape(text: str) -> str:

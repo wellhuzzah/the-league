@@ -32,6 +32,8 @@ __pycache__/
 !/scripts/rollback_nfl_teams.sql
 !/scripts/playoff_status.sql
 !/scripts/rollback_playoff_status.sql
+!/scripts/pg_trgm.sql
+!/scripts/rollback_pg_trgm.sql
 /espn_raw/
 /backups/
 /docs/*
