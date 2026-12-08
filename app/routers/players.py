@@ -94,7 +94,7 @@ async def search_players(q: str = Query(...)):
     the team's later "Commanders D/ST").
 
     When no name contains q, the players with the closest-spelled names instead (at most 8, closest
-    first, then the order above), and fuzzy is true: the site shows them as "Did you mean?"."""
+    first, then the order above), and fuzzy is true: the site offers them as spelling suggestions."""
     term = search_term(q)
     async with (await get_pool()).acquire() as db:
         names, scores = await matching_names(db, term)
