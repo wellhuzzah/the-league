@@ -18,7 +18,7 @@ so it needs box scores (2018 on). Kickers and D/STs get no value.
              one), times the season's weeks. A first-rounder needs a top finish to break even; a late pick
              with a starter's season is a steal.
 
-Steal: the highest value, keepers included. Bust: the lowest value of a drafted pick (not a keeper).
+Steal: the highest value. Bust: the lowest value. Keepers count for both (the owner's call).
 Equal values (to the tenth of a point) go to the earlier pick.
 """
 
@@ -185,6 +185,6 @@ def steal(picks):
 
 
 def bust(picks):
-    """The drafted pick (not a keeper) with the lowest value; equal values go to the earlier pick."""
-    rated = [p for p in picks if p.get("value") is not None and not p["is_keeper"]]
+    """The pick with the lowest value, keepers included; equal values go to the earlier pick."""
+    rated = [p for p in picks if p.get("value") is not None]
     return min(rated, key=lambda p: (p["value"], p["overall_pick"])) if rated else None

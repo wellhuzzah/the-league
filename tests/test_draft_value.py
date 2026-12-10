@@ -135,9 +135,10 @@ class StealAndBust(unittest.TestCase):
 		picks = [self.p(1, -50.0), self.p(80, 120.0, keeper=True), self.p(90, 100.0), self.p(100, None)]
 		self.assertEqual(steal(picks)["overall_pick"], 80)
 
-	def test_the_bust_is_the_lowest_value_of_a_drafted_pick(self):
+	def test_the_bust_is_the_lowest_value_keepers_included(self):
 		picks = [self.p(1, -50.0), self.p(5, -80.0, keeper=True), self.p(100, None)]
-		self.assertEqual(bust(picks)["overall_pick"], 1)
+		self.assertEqual(bust(picks)["overall_pick"], 5)
+		self.assertEqual(bust(picks[:1] + picks[2:])["overall_pick"], 1)
 
 	def test_equal_values_go_to_the_earlier_pick(self):
 		picks = [self.p(90, 100.0), self.p(80, 100.0), self.p(20, -10.0), self.p(10, -10.0)]

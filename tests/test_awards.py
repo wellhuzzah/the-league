@@ -184,10 +184,11 @@ class DraftAwards(unittest.TestCase):
 		self.assertEqual({k: (v["owner"], v["points"], v["value"], v["pos_rank"], v["is_keeper"]) for k, v in got.items()},
 						 {"draft_steal": ("k", 200.0, 130.0, 5, True), "draft_bust": ("a", 20.5, -120.0, 40, False)})
 
-	def test_keepers_are_never_the_bust(self):
+	def test_a_keeper_can_be_the_bust(self):
 		picks = [self.row(1, "k", 0.0, keeper=True), self.row(20, "b", 100.0)]
 		values = {(2024, 1): {"value": -150.0, "pos_rank": 60}, (2024, 20): {"value": -10.0, "pos_rank": 30}}
-		self.assertEqual(draft_awards(picks, values)["draft_bust"]["owner"], "b")
+		got = draft_awards(picks, values)["draft_bust"]
+		self.assertEqual((got["owner"], got["is_keeper"]), ("k", True))
 
 	def test_no_values(self):
 		self.assertEqual(draft_awards([self.row(1, "a", 10.0)], {}), {"draft_steal": None, "draft_bust": None})

@@ -149,15 +149,14 @@ async def draft_tendencies(db):
 @router.get("/value/history")
 async def get_value_history(limit: int = Limit(25)):
     """All-time steals and busts across every draft season with box scores (2018 on), by value
-    (app/draft_value.py): the highest values, keepers in, and the lowest values of drafted picks."""
+    (app/draft_value.py): the highest values and the lowest, keepers in."""
     async with (await get_pool()).acquire() as db:
         rows = await db.fetch(PICK_VALUE.format(where=f"WHERE dp.season IN ({SCORED_SEASONS})"))
         values = await pick_values(db)
 
     rated = by_value([p for p in (value_pick(row, True, values) for row in rows) if p["value"] is not None])
     steals = with_ties(rated, limit, "value")
-    busts = with_ties(sorted([p for p in rated if not p["is_keeper"]],
-                             key=lambda p: (p["value"], p["season"], p["overall_pick"])), limit, "value")
+    busts = with_ties(sorted(rated, key=lambda p: (p["value"], p["season"], p["overall_pick"])), limit, "value")
 
     # NFL team in Week 1 of the pick's season (app/nfl.py)
     await draft_teams(steals + busts)

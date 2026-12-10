@@ -406,7 +406,6 @@ class ApiSmoke(unittest.TestCase):
 					a = got["awards"][key]
 					self.assertEqual((a["overall_pick"], a["value"], a["pos_rank"], a["points"]),
 									 (pick["overall_pick"], pick["value"], pick["pos_rank"], pick["season_points"]), key)
-				self.assertFalse(value["bust"]["is_keeper"])
 			steals.append(value["steal"]["value"])
 			busts.append(value["bust"]["value"])
 		self.assertGreaterEqual(len(steals), 9)
