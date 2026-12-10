@@ -1,42 +1,51 @@
 #!/usr/bin/env python
 r"""
 records_season.py - a season's rows in `records`, the table behind the All-Time Standings, the Team
-page's season list and career stats, the Seasons page and the Tower. Regular-season columns only:
+page's season list and career stats, the Seasons page and the Tower. Every column:
 
 	wins, losses, draws            regular-season games (weeks 1-13), ESPN's winners (tiebreaks included)
 	points_for, points_against     the same games' scores, league adjustments included
 	most_points                    the season's top points_for (exactly one team; a tie stops the script)
+	final_standing                 ESPN's final rank (mTeam rankCalculatedFinal), 1 to the number of teams
+	championship, sacko            final_standing 1, and the last final_standing
 
-The playoff columns (final_standing, championship, sacko) are not handled yet.
+ESPN's final rank agrees with every stored final_standing, 2009-2025 (234 rows), and the champion and the
+sacko have always been 1st and last. The script also checks that the champion won the season's final (its
+last WINNERS_BRACKET game) and that the runner-up lost it.
 
 Nothing here writes to the database. `records` is written by hand as postgres (rockwood_reference.md,
 "records"): rockwood_writer can't write it. The script reads the season read-only as rockwood_api and
-checks every team against ESPN's own record (mTeam record.overall, regular season only; one call,
-archived to espn_raw/). It compares the result with the rows already stored for the season. With --sql
-it writes the data-fix script for the rows that differ, and its rollback, in the form
-rockwood_reference.md asks for: one transaction, each UPDATE keyed by id and checking the row's old
-values.
+checks every team against ESPN's own mTeam (record.overall is the regular season; one call, archived to
+espn_raw/). It compares the result with the rows already stored for the season. With --sql it writes the
+data-fix script and its rollback, in the form rockwood_reference.md asks for: one transaction, every
+statement checking the rows it touches.
 
 	venv\Scripts\python.exe scripts\records_season.py --season 2025          # report only
 	venv\Scripts\python.exe scripts\records_season.py --season 2025 --sql    # + scripts\records_2025.sql
 	                                                                         #   and rollback_records_2025.sql
+
+For a season with rows, the SQL updates the rows that differ (each UPDATE keyed by id and checking the
+row's old values). For the season just finished, which has no rows yet, it inserts every team's row, and
+the rollback deletes exactly those rows. The rows are what marks a season finished across the site
+(Seasons page, Tower), so they go in after the final: run the script after the maintenance run of the
+Thursday after the final, which picks up stat corrections. Until ESPN has final ranks (they read 0 while
+the season is on) and the final is in matchups, it reports that and stops with exit 2.
 
 The SQL rehearses by default (it ends in ROLLBACK); -v commit=1 makes it commit:
 
 	psql -h localhost -U postgres -d rockwood -X -f scripts\records_2025.sql
 	psql -h localhost -U postgres -d rockwood -X -v commit=1 -f scripts\records_2025.sql
 
-A season with no rows yet (the one just finished) is reported, not written. Inserting its rows is not
-built yet. Each row needs final_standing (NOT NULL), championship and sacko, which come from the
-playoffs. Also, having rows is what marks a season finished across the site: before them, the Seasons
-page and the Tower treat it as in progress.
-
-Seasons before 2018 are checked against matchups only (ESPN's per-season endpoint starts in 2018).
-Exit 0: rows match, or the SQL was written. 1: something it can't trust. 2: the season has no rows yet.
+ESPN's per-season endpoint doesn't serve seasons before 2018, so those are checked against the newest
+archived mTeam (espn_raw\<season>\mTeam\none\, fetched through leagueHistory) without calling ESPN.
+Exit 0: rows match, the SQL was written, or a finished season is ready for --sql. 1: something it can't
+trust. 2: the season isn't finished (or its regular season isn't complete in matchups).
 """
 
 import argparse
 import asyncio
+import glob
+import json
 import os
 import sys
 from datetime import date
@@ -50,11 +59,13 @@ sys.path.insert(0, ROOT)
 load_dotenv(os.path.join(ROOT, ".env"))
 
 from espn_import import BASE_URL, REG_SEASON_WEEKS, espn_session  # noqa: E402
-from espn_raw import fetch_archived  # noqa: E402
+from espn_raw import archive_path, fetch_archived, load_archived  # noqa: E402
 
-COLUMNS = ("wins", "losses", "draws", "points_for", "points_against", "most_points")
+COLUMNS = ("wins", "losses", "draws", "points_for", "points_against", "most_points",
+           "final_standing", "championship", "sacko")
 FIRST_ESPN_SEASON = 2018
 CENT = Decimal("0.01")
+TENTH = Decimal("0.1")
 
 GAMES = """
 	SELECT tg.team_id, t.owner, count(*) AS games,
@@ -66,9 +77,20 @@ GAMES = """
 	WHERE tg.season = $1 AND NOT tg.is_playoffs
 	GROUP BY tg.team_id, t.owner"""
 
+# The season's last winners-bracket week: once the season is over, its one game is the final.
+FINAL = """
+	SELECT week, home_team_id, away_team_id, winner_team_id
+	FROM matchups
+	WHERE season = $1 AND playoff_tier = 'WINNERS_BRACKET'
+	  AND week = (SELECT max(week) FROM matchups WHERE season = $1 AND playoff_tier = 'WINNERS_BRACKET')"""
+
 
 class Untrusted(Exception):
 	"""Something about the season that the script won't build SQL on."""
+
+
+class NotFinished(Untrusted):
+	"""The season isn't over (or not yet in matchups): nothing to build yet. Exit 2."""
 
 
 def build_rows(games, reg_weeks, team_ids):
@@ -79,7 +101,7 @@ def build_rows(games, reg_weeks, team_ids):
 		raise Untrusted(f"teams with games {sorted(got)} are not the season's teams {sorted(team_ids)}")
 	short = sorted(g["owner"] for g in games if g["games"] != reg_weeks)
 	if short:
-		raise Untrusted(f"regular season not complete ({reg_weeks} games each): {', '.join(short)}")
+		raise NotFinished(f"regular season not complete ({reg_weeks} games each): {', '.join(short)}")
 	rows = {}
 	for g in games:
 		rows[g["team_id"]] = {
@@ -96,7 +118,7 @@ def build_rows(games, reg_weeks, team_ids):
 
 
 def espn_mismatches(rows, espn):
-	"""Teams whose W-L-T or PF/PA differ from ESPN's. espn: {team_id: (w, l, t, pf, pa)}."""
+	"""Teams whose W-L-T or PF/PA differ from ESPN's. espn: {team_id: (w, l, t, pf, pa, ...)}."""
 	out = []
 	for team_id, r in sorted(rows.items(), key=lambda x: x[1]["owner"]):
 		e = espn.get(team_id)
@@ -107,8 +129,38 @@ def espn_mismatches(rows, espn):
 	return out
 
 
+def playoff_columns(rows, ranks, final, last_week):
+	"""Add final_standing, championship and sacko to rows (in place) from ESPN's final ranks.
+	ranks: {team_id: rankCalculatedFinal}, 0 while the season is on. final: the FINAL query's rows.
+	last_week: the season's last week in matchups. The final must be stored, in that week, and its
+	winner and loser must be ESPN's 1 and 2."""
+	n = len(rows)
+	got = sorted(ranks.get(t) or 0 for t in rows)
+	if not any(got):
+		raise NotFinished("ESPN has no final ranks yet (rankCalculatedFinal is 0 until the season is over)")
+	if got != list(range(1, n + 1)):
+		raise Untrusted(f"ESPN's final ranks are not 1-{n}: {got}")
+	if not final:
+		raise NotFinished("ESPN has final ranks, but matchups has no winners-bracket games yet")
+	if len(final) != 1 or final[0]["week"] != last_week:
+		raise NotFinished(f"ESPN has final ranks, but the final isn't in matchups yet: the last winners-bracket "
+		                  f"week ({final[0]['week']}) has {len(final)} games and the last week stored is {last_week}")
+	g = final[0]
+	if g["winner_team_id"] is None or g["away_team_id"] is None:
+		raise Untrusted(f"the final (week {g['week']}) has no winner")
+	loser = g["away_team_id"] if g["winner_team_id"] == g["home_team_id"] else g["home_team_id"]
+	won, lost = ranks.get(g["winner_team_id"]), ranks.get(loser)
+	if (won, lost) != (1, 2):
+		raise Untrusted(f"ESPN ranks the final's winner (team {g['winner_team_id']}) {won} and its loser "
+		                f"(team {loser}) {lost}, not 1 and 2")
+	for team_id, r in rows.items():
+		r["final_standing"] = ranks[team_id]
+		r["championship"] = ranks[team_id] == 1
+		r["sacko"] = ranks[team_id] == n
+
+
 def changes(rows, stored):
-	"""[(stored row, {column: (old, new)})] for stored rows whose regular-season columns differ."""
+	"""[(stored row, {column: (old, new)})] for stored rows whose columns differ."""
 	by_team = {}
 	for s in stored:
 		if s["team_id"] in by_team:
@@ -131,49 +183,41 @@ def same(a, b):
 
 
 def literal(v):
+	"""SQL literal. Points keep one decimal place unless they need two (1500.8, 1300.25), like every
+	stored row: the scores are in tenths."""
 	if v is None:
 		return "NULL"
 	if isinstance(v, bool):
 		return "true" if v else "false"
 	if isinstance(v, Decimal):
-		return str(v.quantize(CENT))
+		v = v.quantize(CENT)
+		return str(v.quantize(TENTH) if v == v.quantize(TENTH) else v)
 	return str(int(v))
 
 
-def fix_sql(season, owners, fixes, undo=False):
-	"""The data-fix script (or its rollback, undo=True) for changes(). owners: {team_id: owner}."""
-	name = f"rollback_records_{season}.sql" if undo else f"records_{season}.sql"
-	other = f"records_{season}.sql" if undo else f"rollback_records_{season}.sql"
-	head = [
-		f"-- {name}: {'undo of the fix to ' if undo else ''}records {season}, regular-season columns of {len(fixes)} rows",
-		f"-- (wins, losses, draws, points_for, points_against, most_points). Generated {date.today()} by",
-		"-- scripts/records_season.py from the season's regular-season games, which agreed with ESPN's mTeam.",
+def matches(row):
+	"""SQL condition: every column of the row as given."""
+	return " AND ".join(f"{c} IS NOT DISTINCT FROM {literal(row[c])}" for c in COLUMNS)
+
+
+def run_lines(name):
+	return [
 		"-- Run as postgres. It rehearses (ROLLBACK) unless -v commit=1 is given:",
 		f"--   psql -h localhost -U postgres -d rockwood -X -f scripts\\{name}",
-		f"--   psql -h localhost -U postgres -d rockwood -X -v commit=1 -f scripts\\{name}",
-	]
-	if not undo:
-		head.append(f"-- Back up first: pg_dump -h localhost -U postgres -d rockwood -t records -Fc "
-		            f"-f backups\\records_{season}_{date.today():%Y%m%d}.dump")
-	head.append(f"-- {'Redo' if undo else 'Undo'}: scripts\\{other}")
-	body = []
-	for s, diff in fixes:
-		old = {c: s[c] for c in COLUMNS}
-		new = {**old, **{c: v[1] for c, v in diff.items()}}
-		before, after = (new, old) if undo else (old, new)
-		owner = owners[s["team_id"]]
-		head.append(f"--   id {s['id']} {owner}: " + ", ".join(
-			f"{c} {literal(before[c])} -> {literal(after[c])}" for c in COLUMNS if not same(before[c], after[c])))
-		body.append(
-			f"\tUPDATE records SET {', '.join(f'{c} = {literal(after[c])}' for c in COLUMNS)}\n"
-			f"\t WHERE id = {s['id']} AND season = {season} AND team_id = {s['team_id']}\n"
-			f"\t   AND {' AND '.join(f'{c} IS NOT DISTINCT FROM {literal(before[c])}' for c in COLUMNS)};\n"
-			f"\tIF NOT FOUND THEN RAISE EXCEPTION 'records id {s['id']} ({season}, team {s['team_id']}) "
-			f"is not as expected'; END IF;")
+		f"--   psql -h localhost -U postgres -d rockwood -X -v commit=1 -f scripts\\{name}"]
+
+
+def backup_line(season):
+	return (f"-- Back up first: pg_dump -h localhost -U postgres -d rockwood -t records -Fc "
+	        f"-f backups\\records_{season}_{date.today():%Y%m%d}.dump")
+
+
+def transaction(head, body, declare=""):
 	return "\n".join(head + [
 		"\\set ON_ERROR_STOP on",
 		"BEGIN;",
 		"DO $$",
+		*([declare] if declare else []),
 		"BEGIN",
 		*body,
 		"END $$;",
@@ -187,18 +231,115 @@ def fix_sql(season, owners, fixes, undo=False):
 		""])
 
 
+def fix_sql(season, owners, fixes, undo=False):
+	"""The data-fix script (or its rollback, undo=True) for changes(). owners: {team_id: owner}."""
+	name = f"rollback_records_{season}.sql" if undo else f"records_{season}.sql"
+	other = f"records_{season}.sql" if undo else f"rollback_records_{season}.sql"
+	head = [
+		f"-- {name}: {'undo of the fix to ' if undo else ''}records {season}, {len(fixes)} rows.",
+		f"-- Generated {date.today()} by scripts/records_season.py from the season's games, which agreed with",
+		"-- ESPN's mTeam. Each UPDATE sets every column and checks the row's old values:",
+		f"-- {', '.join(COLUMNS)}.",
+		*run_lines(name),
+	]
+	if not undo:
+		head.append(backup_line(season))
+	head.append(f"-- {'Redo' if undo else 'Undo'}: scripts\\{other}")
+	body = []
+	for s, diff in fixes:
+		old = {c: s[c] for c in COLUMNS}
+		new = {**old, **{c: v[1] for c, v in diff.items()}}
+		before, after = (new, old) if undo else (old, new)
+		owner = owners[s["team_id"]]
+		head.append(f"--   id {s['id']} {owner}: " + ", ".join(
+			f"{c} {literal(before[c])} -> {literal(after[c])}" for c in COLUMNS if not same(before[c], after[c])))
+		body.append(
+			f"\tUPDATE records SET {', '.join(f'{c} = {literal(after[c])}' for c in COLUMNS)}\n"
+			f"\t WHERE id = {s['id']} AND season = {season} AND team_id = {s['team_id']}\n"
+			f"\t   AND {matches(before)};\n"
+			f"\tIF NOT FOUND THEN RAISE EXCEPTION 'records id {s['id']} ({season}, team {s['team_id']}) "
+			f"is not as expected'; END IF;")
+	return transaction(head, body)
+
+
+def insert_sql(season, rows, undo=False):
+	"""The INSERT of a finished season's rows, or (undo=True) the DELETE of exactly those rows."""
+	name = f"rollback_records_{season}.sql" if undo else f"records_{season}.sql"
+	other = f"records_{season}.sql" if undo else f"rollback_records_{season}.sql"
+	n = len(rows)
+	ordered = sorted(rows.items(), key=lambda x: x[1]["final_standing"])
+	head = [
+		f"-- {name}: {'delete' if undo else 'insert'} the {n} records rows of {season}"
+		+ (f", which scripts\\{other} inserted." if undo else ", the season just finished."),
+		f"-- Generated {date.today()} by scripts/records_season.py from the season's games and ESPN's mTeam",
+		"-- (W-L-T and PF/PA agreed; final_standing is ESPN's rankCalculatedFinal, and the champion won the final).",
+		*run_lines(name),
+	]
+	if undo:
+		head.append(f"-- It stops if any of the rows has changed since, or if {season} has rows the insert didn't write.")
+	else:
+		head += [
+			backup_line(season),
+			f"-- The rows mark {season} finished across the site (Seasons page, All-Time Standings, Team pages, Tower).",
+			"-- A rehearsal uses up records_id_seq values, so the committed rows' ids may skip a few (harmless).",
+		]
+	head.append(f"-- {'Redo' if undo else 'Undo'}: scripts\\{other}")
+	for team_id, r in ordered:
+		flags = [f for f, on in (("champion", r["championship"]), ("sacko", r["sacko"]),
+		                         ("most points", r["most_points"])) if on]
+		head.append(f"--   {r['final_standing']:>2}. {r['owner']} (team {team_id}): {r['wins']}-{r['losses']}-{r['draws']}, "
+		            f"{literal(r['points_for'])}/{literal(r['points_against'])}" + (f", {', '.join(flags)}" if flags else ""))
+	if undo:
+		body = []
+		for team_id, r in ordered:
+			body.append(
+				f"\tDELETE FROM records WHERE season = {season} AND team_id = {team_id}\n"
+				f"\t   AND {matches(r)};\n"
+				f"\tGET DIAGNOSTICS n = ROW_COUNT;\n"
+				f"\tIF n <> 1 THEN RAISE EXCEPTION 'records {season}, team {team_id}: % rows as inserted, expected 1', n; END IF;")
+		body.append(
+			f"\tIF EXISTS (SELECT 1 FROM records WHERE season = {season}) THEN\n"
+			f"\t\tRAISE EXCEPTION 'records has {season} rows that {other} did not insert';\n"
+			f"\tEND IF;")
+	else:
+		values = ",\n".join(
+			f"\t\t({season}, {team_id}, " + ", ".join(literal(r[c]) for c in COLUMNS) + ")" for team_id, r in ordered)
+		body = [
+			f"\tIF EXISTS (SELECT 1 FROM records WHERE season = {season}) THEN\n"
+			f"\t\tRAISE EXCEPTION 'records already has rows for {season}';\n"
+			f"\tEND IF;",
+			f"\tINSERT INTO records (season, team_id, {', '.join(COLUMNS)})\n\tVALUES\n{values};",
+			f"\tGET DIAGNOSTICS n = ROW_COUNT;\n"
+			f"\tIF n <> {n} THEN RAISE EXCEPTION 'inserted % rows, expected {n}', n; END IF;",
+		]
+	return transaction(head, body, declare="DECLARE n integer;")
+
+
 def fetch_espn(season, team_map):
-	"""{team_id: (w, l, t, pf, pa)} from ESPN's mTeam record.overall (the regular season)."""
-	r = fetch_archived(espn_session(), BASE_URL.format(year=season), season, ["mTeam"], timeout=60)
-	r.raise_for_status()
+	"""(source, {team_id: (w, l, t, pf, pa, final_rank)}) from ESPN's mTeam: record.overall (the regular
+	season) and rankCalculatedFinal (0 until the season is over). From 2018 one live call, archived to
+	espn_raw/. Earlier seasons, which the per-season endpoint no longer serves, come from the newest
+	archived response (fetched through leagueHistory); (None, None) if there isn't one."""
+	if season >= FIRST_ESPN_SEASON:
+		r = fetch_archived(espn_session(), BASE_URL.format(year=season), season, ["mTeam"], timeout=60)
+		r.raise_for_status()
+		data, source = r.json(), "ESPN's mTeam"
+	else:
+		files = sorted(glob.glob(os.path.join(archive_path(season, ["mTeam"], None), "*_200.json.gz")))
+		if not files:
+			return None, None
+		data, source = json.loads(load_archived(files[-1])), f"ESPN's archived mTeam ({os.path.basename(files[-1])})"
+	if isinstance(data, list):  # leagueHistory wraps the season in a list
+		data = data[0] if data else {}
 	out = {}
-	for t in r.json().get("teams") or []:
+	for t in data.get("teams") or []:
 		if t.get("id") not in team_map:
 			raise Untrusted(f"ESPN team {t.get('id')} is not in espn_team_map for {season}")
 		o = t["record"]["overall"]
 		out[team_map[t["id"]]] = (int(o["wins"]), int(o["losses"]), int(o["ties"]),
-		                          Decimal(str(o["pointsFor"])), Decimal(str(o["pointsAgainst"])))
-	return out
+		                          Decimal(str(o["pointsFor"])), Decimal(str(o["pointsAgainst"])),
+		                          int(t.get("rankCalculatedFinal") or 0))
+	return source, out
 
 
 async def load(season):
@@ -216,56 +357,84 @@ async def load(season):
 			open_games = await conn.fetchval("""
 				SELECT count(*) FROM matchups WHERE season = $1 AND NOT is_playoffs
 				  AND winner_team_id IS NULL AND home_score <> away_score""", season)
+			final = [dict(r) for r in await conn.fetch(FINAL, season)]
+			last_week = await conn.fetchval("SELECT max(week) FROM matchups WHERE season = $1", season)
 			stored = [dict(r) for r in await conn.fetch(
 				f"SELECT id, team_id, {', '.join(COLUMNS)} FROM records WHERE season = $1", season)]
 	finally:
 		await conn.close()
-	return team_map, reg_weeks, games, open_games, stored
+	return team_map, reg_weeks, games, open_games, final, last_week, stored
 
 
 def report(rows, fixes, stored):
 	changed = {s["team_id"]: diff for s, diff in fixes}
-	print(f"  {'owner':10} {'W-L-T':8} {'PF':>8} {'PA':>8}  MP  stored")
-	for team_id, r in sorted(rows.items(), key=lambda x: (-x[1]["wins"], -x[1]["points_for"])):
+	print(f"  {'#':>2}  {'owner':10} {'W-L-T':8} {'PF':>8} {'PA':>8}  MP  {'':8}  stored")
+	for team_id, r in sorted(rows.items(), key=lambda x: x[1]["final_standing"]):
 		status = "-" if not stored else ("differs: " + ", ".join(changed[team_id]) if team_id in changed else "same")
 		record = f"{r['wins']}-{r['losses']}-{r['draws']}"
-		print(f"  {r['owner']:10} {record:8} {r['points_for']:>8} "
-		      f"{r['points_against']:>8}  {'*' if r['most_points'] else ' '}   {status}")
+		title = "champion" if r["championship"] else "sacko" if r["sacko"] else ""
+		print(f"  {r['final_standing']:>2}  {r['owner']:10} {record:8} {r['points_for']:>8} "
+		      f"{r['points_against']:>8}  {'*' if r['most_points'] else ' '}   {title:8}  {status}")
+
+
+def write_pair(season, make):
+	"""Write make(undo=False) to scripts\\records_<season>.sql and make(undo=True) to its rollback."""
+	for undo in (False, True):
+		path = os.path.join(ROOT, "scripts", f"{'rollback_' if undo else ''}records_{season}.sql")
+		if os.path.exists(path):
+			sys.exit(f"ERROR: {path} already exists; move it aside first")
+	for undo in (False, True):
+		path = os.path.join(ROOT, "scripts", f"{'rollback_' if undo else ''}records_{season}.sql")
+		with open(path, "w", encoding="utf-8", newline="\n") as f:
+			f.write(make(undo=undo))
+		print(f"Wrote {path}")
 
 
 def main():
-	ap = argparse.ArgumentParser(description="Check a season's records rows (regular-season columns) "
-	                                         "and write the SQL to fix them.")
+	ap = argparse.ArgumentParser(description="Check a season's records rows against its games and ESPN, "
+	                                         "and write the SQL to fix them or, for the season just "
+	                                         "finished, to insert them.")
 	ap.add_argument("--season", type=int, required=True)
 	ap.add_argument("--sql", action="store_true", help="write scripts\\records_<season>.sql and its rollback")
 	args = ap.parse_args()
 	season = args.season
 
-	team_map, reg_weeks, games, open_games, stored = asyncio.run(load(season))
+	team_map, reg_weeks, games, open_games, final, last_week, stored = asyncio.run(load(season))
 	try:
 		if not team_map:
 			raise Untrusted(f"no espn_team_map rows for {season}")
 		if open_games:
 			raise Untrusted(f"{open_games} regular-season games have no winner and unequal scores")
 		rows = build_rows(games, reg_weeks, team_map.values())
-		if season >= FIRST_ESPN_SEASON:
-			bad = espn_mismatches(rows, fetch_espn(season, team_map))
-			if bad:
-				raise Untrusted("ESPN's record differs:\n    " + "\n    ".join(bad))
-			espn_note = "agrees with ESPN's mTeam"
-		else:
-			espn_note = "not checked against ESPN (before 2018)"
+		source, espn = fetch_espn(season, team_map)
+		if espn is None:
+			raise Untrusted(f"no ESPN mTeam for {season}: none archived, and the per-season endpoint "
+			                f"starts in {FIRST_ESPN_SEASON}")
+		bad = espn_mismatches(rows, espn)
+		if bad:
+			raise Untrusted("ESPN's record differs:\n    " + "\n    ".join(bad))
+		playoff_columns(rows, {t: e[5] for t, e in espn.items()}, final, last_week)
 		fixes = changes(rows, stored) if stored else []
+	except NotFinished as e:
+		print(f"{season} isn't finished: {e}."
+		      + (f"\nNote: records already has {len(stored)} rows for {season}." if stored else ""))
+		sys.exit(2)
 	except Untrusted as e:
 		sys.exit(f"ERROR: {season}: {e}")
 
-	print(f"=== records {season}: {len(rows)} teams, {reg_weeks} regular-season weeks, {espn_note} ===")
+	print(f"=== records {season}: {len(rows)} teams, {reg_weeks} regular-season weeks, "
+	      f"agrees with {source}, final in week {final[0]['week']} ===")
 	report(rows, fixes, stored)
 	if not stored:
-		print(f"\n{season} has no records rows yet. Inserting them is not built: a row needs final_standing "
-		      "(NOT NULL), championship and sacko from the playoffs, and the rows mark the season finished "
-		      "across the site.")
-		sys.exit(2)
+		print(f"\n{season} has no records rows yet; these {len(rows)} are ready to insert. Inserting them "
+		      "marks the season finished across the site.")
+		if not args.sql:
+			print("Run again with --sql to write the INSERT and its rollback.")
+			return
+		write_pair(season, lambda undo: insert_sql(season, rows, undo))
+		print("Rehearse it, back up records, apply with -v commit=1, then run this script again (it should say "
+		      "the rows match) and venv\\Scripts\\python.exe -B -m unittest tests.test_records_audit -v")
+		return
 	if not fixes:
 		print(f"\nThe stored {season} rows already match. Nothing to write.")
 		return
@@ -274,13 +443,7 @@ def main():
 		print("Run again with --sql to write the fix and its rollback.")
 		return
 	owners = {t: r["owner"] for t, r in rows.items()}
-	for undo in (False, True):
-		path = os.path.join(ROOT, "scripts", f"{'rollback_' if undo else ''}records_{season}.sql")
-		if os.path.exists(path):
-			sys.exit(f"ERROR: {path} already exists; move it aside first")
-		with open(path, "w", encoding="utf-8", newline="\n") as f:
-			f.write(fix_sql(season, owners, fixes, undo))
-		print(f"Wrote {path}")
+	write_pair(season, lambda undo: fix_sql(season, owners, fixes, undo))
 	print("Rehearse it, back up records, apply with -v commit=1, then run "
 	      "venv\\Scripts\\python.exe -B -m unittest tests.test_records_audit -v")
 

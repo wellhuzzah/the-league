@@ -34,6 +34,9 @@ __pycache__/
 !/scripts/rollback_playoff_status.sql
 !/scripts/pg_trgm.sql
 !/scripts/rollback_pg_trgm.sql
+# records_season.py --sql output for a season (records_2026.sql, rollback_records_2026.sql)
+!/scripts/records_[0-9][0-9][0-9][0-9].sql
+!/scripts/rollback_records_[0-9][0-9][0-9][0-9].sql
 /espn_raw/
 /backups/
 /docs/*
