@@ -556,6 +556,85 @@ class RecordsStep(unittest.TestCase):
 		self.assertEqual([l[1] for l in self.lines], ["FAIL"])
 
 
+# Endings of league_recap.py --auto runs
+OUT_POSTED = "**Rockwood · 2026 Week 14 · Play-in**\n...\n\nposted 2026 week 14\n"
+OUT_NOTHING = "nothing new: 2026 week 14 is the last posted\n"
+OUT_POST_FAILED = "ERROR: posting 2026 week 15 failed (HTTP 404); not recorded, so the next run tries again\n"
+
+
+class RecapStep(unittest.TestCase):
+	"""step_recap with the script and the log replaced by stubs."""
+
+	def setUp(self):
+		self.calls, self.lines, self.result = [], [], (0, OUT_POSTED)
+
+		def run(step, label, args, timeout=1800):
+			self.calls.append(args)
+			return self.result
+
+		for p in (mock.patch.object(wm, "run", run), mock.patch.object(wm, "NEW_WEEKS", []),
+		          mock.patch.object(wm, "log", lambda step, status, detail: self.lines.append((step, status, detail))),
+		          mock.patch.dict(os.environ, {"LEAGUE_WEBHOOK_URL": "https://discord.com/api/webhooks/1/x"})):
+			p.start()
+			self.addCleanup(p.stop)
+
+	def test_exit_codes(self):
+		self.assertEqual(wm.check_recap(0, OUT_POSTED), ("ok", "posted 2026 week 14"))
+		self.assertEqual(wm.check_recap(2, OUT_NOTHING), ("skip", OUT_NOTHING.strip()))
+		self.assertEqual(wm.check_recap(1, OUT_POST_FAILED), ("FAIL", "exit=1: " + OUT_POST_FAILED.strip()))
+
+	def test_a_week_imported_this_run_is_passed_on(self):
+		wm.NEW_WEEKS.append(14)
+		self.assertTrue(wm.step_recap(2026, True))
+		self.assertEqual(self.calls, [[wm.RECAP_SCRIPT, "--auto", "--season", "2026", "--new-week"]])
+		self.assertEqual(self.lines, [("recap", "ok", "posted 2026 week 14")])
+
+	def test_thursday_with_nothing_imported(self):
+		self.result = (2, OUT_NOTHING)
+		self.assertTrue(wm.step_recap(2026, True))
+		self.assertEqual(self.calls, [[wm.RECAP_SCRIPT, "--auto", "--season", "2026"]])
+		self.assertEqual(self.lines[0][1], "skip")
+
+	def test_a_failed_post_fails_the_step(self):
+		self.result = (1, OUT_POST_FAILED)
+		self.assertFalse(wm.step_recap(2026, True))
+		self.assertEqual(self.lines[0][1], "FAIL")
+
+	def test_no_webhook_or_failed_scores_runs_nothing(self):
+		self.assertTrue(wm.step_recap(2026, False))
+		with mock.patch.dict(os.environ, {"LEAGUE_WEBHOOK_URL": ""}):
+			self.assertTrue(wm.step_recap(2026, True))
+		self.assertEqual((self.calls, [l[1] for l in self.lines]), ([], ["skip", "skip"]))
+		self.assertEqual(self.lines[1][2], "LEAGUE_WEBHOOK_URL not set")
+
+
+class ScoresStepNewWeeks(unittest.TestCase):
+	"""step_scores records the weeks it stored for the first time, for the recap step."""
+
+	def test_new_week_is_recorded(self):
+		stored = [{"week": w, "matchups": 7, "box_rows": 126} for w in range(1, 14)]
+		after = stored + [{"week": 14, "matchups": 3, "box_rows": 54}]
+		snapshots = [stored, after]
+
+		def query(sql, *args):
+			if "espn_team_map" in sql:
+				return [{"n": 14}]
+			if "draft_picks" in sql:
+				return [{"n": 224}]
+			if "box_scores" in sql:
+				return snapshots.pop(0)
+			raise AssertionError(f"unexpected query: {sql}")
+
+		info = {"weeks": list(range(1, 15)), "per_week": {**{w: 7 for w in range(1, 14)}, 14: 3}, "new_max": 14,
+		        "db_max": 13, "rows_seen": 13 * 126 + 54, "slots_new": [], "slots_stored": 0}
+		with mock.patch.object(wm, "query", query), mock.patch.object(wm, "run", lambda *a, **k: (0, "")), \
+		     mock.patch.object(wm, "check_scores", lambda *a: ([], info)), \
+		     mock.patch.object(wm, "latest_league_status", lambda season: None), \
+		     mock.patch.object(wm, "log", lambda *a: None), mock.patch.object(wm, "NEW_WEEKS", []):
+			self.assertTrue(wm.step_scores(2026, set()))
+			self.assertEqual(wm.NEW_WEEKS, [14])
+
+
 # --------------------------------------------------------------------------- #
 # heads-up post and "new since the last ok run"
 # --------------------------------------------------------------------------- #

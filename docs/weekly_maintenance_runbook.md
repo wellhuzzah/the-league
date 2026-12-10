@@ -149,6 +149,44 @@ OUT tags and its Playoffs tab read them. Needs the season's `espn_team_map`, whi
 **Warnings are not fatal**: a clinch type ESPN hasn't sent before is stored as sent and named in the
 output; `app/playoffs.py` (`status_tag`) treats any type other than `UNKNOWN` and `ELIMINATED` as IN.
 
+## Recap step (`scripts/league_recap.py`)
+
+Posts a short recap of each new week to the league's Discord channel: the results (in the playoffs by
+round and with seeds, then the consolation games and the toilet bowl, and the champion after the final),
+six highlights by the Awards tab's rules, next week's playoff games once they're set, and a link to the
+season page. It runs in season, after the standings step, only when `.env` has `LEAGUE_WEBHOOK_URL` and
+the scores step didn't fail. It only reads the database.
+
+To set it up: in Discord, *Server Settings → Integrations → Webhooks → New Webhook*, pick the league's
+channel, *Copy Webhook URL*, and add `LEAGUE_WEBHOOK_URL=<that URL>` to `.env`. Anyone with the URL can
+post to the channel, so keep it as private as a password. To see a recap without posting it, or to post
+one now:
+
+```
+venv\Scripts\python.exe scripts\league_recap.py                          # the newest week, printed only
+venv\Scripts\python.exe scripts\league_recap.py --season 2025 --week 17  # any stored week
+venv\Scripts\python.exe scripts\league_recap.py --post                   # post the newest week now
+venv\Scripts\python.exe scripts\league_recap.py --auto --dry-run         # what the next run would post
+```
+
+`league_recap.state` (gitignored) holds the last week posted. Each run posts every stored week after it,
+at most two, so a post that failed goes out on the next run. With no state file yet, a run posts a week
+only if it imported that week itself; otherwise it records the newest week without posting it, and the
+first recap is the following week (`--post` posts the skipped one). Delete the file to start over. The
+recap goes out on Tuesday, so Thursday's stat corrections aren't in it.
+
+| Log line | Meaning | Check |
+|---|---|---|
+| `skip LEAGUE_WEBHOOK_URL not set` | Not set up | Nothing, unless you want recaps. |
+| `ok posted 2026 week 14` | Posted | Nothing. |
+| `skip nothing new: …` | Thursday's run, or the week was already posted | Nothing. |
+| `skip start at … without posting it …` | The first run after the webhook was added, and it imported no week | Nothing; `--post` posts that week if you want it. |
+| `FAIL exit=1: ERROR: posting … failed (HTTP 401/404)` | The webhook was deleted in Discord, or the URL is wrong | Make a new webhook and update `.env`, or delete the line to stop recaps. The next run posts what was missed. |
+| `FAIL exit=1: ERROR: posting … failed (HTTP 429, 5xx or ConnectionError)` | Discord rate limit or outage | Nothing; the next run tries again. |
+| `FAIL exit=1: ERROR: LEAGUE_WEBHOOK_URL is not a Discord webhook URL …` | The value isn't `https://discord.com/api/webhooks/…` | Fix it in `.env`. |
+| `FAIL exit=1: ERROR: … has N of 7 games stored` | A regular-season week is only partly in the database | The scores step's output. |
+| `FAIL exit=1: ERROR: can't read league_recap.state …` | The state file is damaged | Fix it, or delete it to start over. |
+
 ## Records step (`scripts/records_season.py`)
 
 Closes out the season. `records` has one row per team per finished season (regular-season record and
@@ -211,11 +249,13 @@ the season over, or inserts its records rows.
 task stops running altogether. Its schedule should expect both runs (a Tuesday and Thursday cron), or
 the Thursday pings alone keep it green. The 8-day stale alert only fires when both runs have stopped
 or failed. Messages contain the run's log lines with every `.env` value redacted.
+`LEAGUE_WEBHOOK_URL` is only for the recap step's posts to the league's channel; alerts never go there.
 
 ## Tests
 
 `venv\Scripts\python.exe -B -m unittest discover -s tests -v` runs every suite; `test_bracket.py` checks the
-playoff bracket against 2025's real games, offline. `test_guardrails.py` replays
+playoff bracket against 2025's real games, offline. `test_league_recap.py` checks the recap's text and which weeks a run posts (offline, plus two read-only
+database tests). `test_guardrails.py` replays
 captured dry runs through the guardrails offline (no DB, ESPN or notifications). `test_api_smoke.py` needs
 the database: it starts the API from the working tree on a spare port as `rockwood_api` and calls every GET
 route (read-only; skipped if `.env` has no `API_DATABASE_URL`). Run them after any change to `weekly_maintenance.py`, then

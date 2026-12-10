@@ -16,6 +16,8 @@ __pycache__/
 /weekly_maintenance.log
 /maintenance_output/
 /weekly_maintenance.last_success
+/league_recap.state
+/league_recap.state.tmp
 /ddns_update.log
 /ddns_update.state
 /ddns_task.xml

@@ -12,6 +12,8 @@ Steps, in order, each independent (a failure is logged and the next step still r
 	         the ESPN archive the scores step just wrote, plus nflverse's weekly rosters)
 	standings playoff_status_import.py --season S  (playoff_status, playoff_settings: ESPN's seeds,
 	         clinch status and playoff odds after the latest completed week)
+	recap    scripts/league_recap.py --auto --season S (in season: each new week's recap, posted once
+	         to the league's Discord channel; LEAGUE_WEBHOOK_URL, below. Reads only)
 	records  scripts/records_season.py --season S (records, the final standings: inserted once the
 	         season is over, then checked against ESPN each run; see below)
 	backup   nightly_backup.py --push   (fresh pg_dump; redacted SQL copy to rockwood-archive)
@@ -43,12 +45,17 @@ again when the rows go in. After that each run in season checks the stored rows 
 ESPN; rows that differ are a FAIL (fix them by hand with records_season.py --sql). A season still
 unfinished after January 31 is a FAIL too. Out of season the step runs only while the season has no rows.
 
+The recap step runs in season when LEAGUE_WEBHOOK_URL is set and the scores step didn't fail. It posts
+every stored week newer than the last one it posted (league_recap.state), so a week whose post failed
+goes out on the next run; with no state file yet it posts a week only if this run imported it. A failed
+post is a FAIL. The script's docstring has the rest.
+
 One line per step per run goes to weekly_maintenance.log (gitignored). Each step's full output is
 kept in maintenance_output/ (gitignored) for when a guardrail trips.
 
 Exit code: 0 if every step passed or was skipped; otherwise the sum of 1 (feed), 2 (scores),
-4 (waivers), 8 (backup), 16 (analyze), 32 (teams), 64 (standings), 128 (records) for the steps that
-failed.
+4 (waivers), 8 (backup), 16 (analyze), 32 (teams), 64 (standings), 128 (records), 256 (recap) for the
+steps that failed.
 
 Notifications (optional, set in .env; nothing is sent when unset):
 	NOTIFY_WEBHOOK_URL  Discord or Slack incoming webhook (or an ntfy topic URL). Posted when a
@@ -57,6 +64,8 @@ Notifications (optional, set in .env; nothing is sent when unset):
 	                    the season over or inserted its records rows, posts one line.
 	HEALTHCHECK_URL     healthchecks.io-style ping URL: pinged on success, URL + "/fail" on
 	                    failure. Its own schedule alerts you if the task stops running at all.
+	LEAGUE_WEBHOOK_URL  Discord webhook for the league's own channel: the recap step's weekly recap,
+	                    and nothing else (no alerts, no log lines).
 	Message text is this run's log lines with every .env value replaced by [redacted].
 	A failed or crashing alert never changes the exit code.
 weekly_maintenance.last_success (gitignored) holds the time of the last fully successful run.
@@ -93,7 +102,7 @@ PYTHON = sys.executable
 LOG = os.path.join(HERE, "weekly_maintenance.log")
 OUTPUT_DIR = os.path.join(HERE, "maintenance_output")
 STEP_BITS = {"feed": 1, "scores": 2, "waivers": 4, "backup": 8, "analyze": 16, "teams": 32, "standings": 64,
-             "records": 128}
+             "records": 128, "recap": 256}
 
 REG_SEASON_WEEKS = 13          # weeks 14+ are playoffs (matches espn_import.py)
 STARTERS_PER_TEAM = 9
@@ -108,6 +117,7 @@ RECORDS_SCRIPT = os.path.join("scripts", "records_season.py")
 CLOSE_OUT_WEEKDAY = 3          # Thursday: a finished season's records rows wait for its stat corrections
 CLOSE_OUT_BY = (1, 31)         # a season still unfinished after this month and day (next year) is a FAIL
 SUMMARY = re.compile(r"^Summary: (.+)$", re.M)     # records_season.py's last line
+RECAP_SCRIPT = os.path.join("scripts", "league_recap.py")
 
 # The only importer warning the scores step lets through (espn_import.py, box scores)
 EMPTY_SLOT = re.compile(r"box wk(\d+) team (\d+): (\d+) starters \(expected 9\) \u2014 empty lineup slot\(s\)\.")
@@ -124,6 +134,7 @@ LAST_SUCCESS = os.path.join(HERE, "weekly_maintenance.last_success")
 STALE_DAYS = 8                 # runs Tue + Thu: more than this since a clean run means both stopped
 RUN_LINES = []                 # this run's log lines, for the notification
 HEADS_UP = []                  # events let through for the first time this run, for a one-line post
+NEW_WEEKS = []                 # weeks the scores step stored for the first time this run, for the recap
 
 
 def current_season(today):
@@ -594,6 +605,7 @@ def step_scores(season, accept):
 	                    f"box_scores {rows_after} (+{rows_after - sum(r['box_rows'] for r in stored.values())})" + note)
 	if new:
 		HEADS_UP.append("empty lineup slot " + ", ".join(new))
+	NEW_WEEKS.extend(range(db_max + 1, new_max + 1))
 	return True
 
 
@@ -747,6 +759,29 @@ def step_records(season, today, scores_ok):
 	return status != "FAIL"
 
 
+def check_recap(code, out):
+	"""(status, detail) for a league_recap.py --auto run: 0 posted, 2 nothing to post, else a failure."""
+	if code == 0:
+		return "ok", last_line(out)
+	if code == 2:
+		return "skip", last_line(out)
+	return "FAIL", f"exit={code}: {last_line(out)}"
+
+
+def step_recap(season, scores_ok):
+	if not os.getenv("LEAGUE_WEBHOOK_URL"):
+		log("recap", "skip", "LEAGUE_WEBHOOK_URL not set")
+		return True
+	if not scores_ok:
+		log("recap", "skip", "scores step failed; the next run posts what's new")
+		return True
+	code, out = run("recap", "auto", [RECAP_SCRIPT, "--auto", "--season", str(season),
+	                                  *(["--new-week"] if NEW_WEEKS else [])], timeout=300)
+	status, detail = check_recap(code, out)
+	log("recap", status, detail)
+	return status != "FAIL"
+
+
 def step_backup():
 	code, out = run("backup", "run", ["nightly_backup.py", "--push"])
 	if code:
@@ -828,9 +863,10 @@ def main():
 	steps = [("feed", lambda: step_feed(season, today))]
 	if in_season(today, season):
 		steps += [("scores", lambda: step_scores(season, accept)), ("waivers", lambda: step_waivers(season, accept)),
-		          ("teams", lambda: step_teams(season, accept)), ("standings", lambda: step_standings(season, accept))]
+		          ("teams", lambda: step_teams(season, accept)), ("standings", lambda: step_standings(season, accept)),
+		          ("recap", lambda: step_recap(season, "scores" not in failed))]
 	else:
-		for step in ("scores", "waivers", "teams", "standings"):
+		for step in ("scores", "waivers", "teams", "standings", "recap"):
 			log(step, "skip", f"off-season ({season} season)")
 	# records before backup, so the dump has a season's rows the day they go in; analyze stays last
 	steps += [("records", lambda: step_records(season, today, "scores" not in failed)),
