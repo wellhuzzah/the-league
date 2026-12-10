@@ -355,11 +355,11 @@ class ApiSmoke(unittest.TestCase):
 		return {(int(r["season"]), r["week"], r["team_id"]) for r in asyncio.run(fetch())}
 
 	def test_awards_agree_with_the_season_page(self):
-		# The Awards tab sits under the Season page's stamps: MVP and the most bullshit team must be the
-		# stamps' picks (SeasonPage.jsx: the first of equals in list order). High and low score are the
-		# stamps' picks too, but among games that aren't toilet bowl games: the stamps count those, the
-		# awards don't. A team's points started over the regular season are its scores less league
-		# adjustments.
+		# The Awards tab agrees with the Season page's stamps (on its Standings tab): MVP and the most
+		# bullshit team must be the stamps' picks (SeasonPage.jsx: the first of equals in list order). High
+		# and low score are the stamps' picks too, but among games that aren't toilet bowl games: the
+		# stamps count those, the awards don't. A team's points started over the regular season are its
+		# scores less league adjustments.
 		get = lambda url: json.load(urllib.request.urlopen(self.base + url, timeout=60))
 		player_awards = ("mvp", "waiver_mvp", "draft_steal", "draft_bust", "benchwarmer", "sharpest", "coulda_won")
 		toilet = self.toilet_games()
