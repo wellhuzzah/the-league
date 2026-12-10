@@ -12,6 +12,8 @@ Steps, in order, each independent (a failure is logged and the next step still r
 	         the ESPN archive the scores step just wrote, plus nflverse's weekly rosters)
 	standings playoff_status_import.py --season S  (playoff_status, playoff_settings: ESPN's seeds,
 	         clinch status and playoff odds after the latest completed week)
+	records  scripts/records_season.py --season S (records, the final standings: inserted once the
+	         season is over, then checked against ESPN each run; see below)
 	backup   nightly_backup.py --push   (fresh pg_dump; redacted SQL copy to rockwood-archive)
 	analyze  SELECT rockwood_analyze()  (planner statistics; the function runs ANALYZE as its
 	         owner, postgres, since rockwood_writer can't ANALYZE tables it doesn't own on PG 16)
@@ -31,16 +33,28 @@ by tests/test_guardrails.py.
 Outside the season (February-August) the imports are skipped; the feed step keeps running until
 ESPN removes the feed (activity_feed_archive.py exit 3), which is then logged as information.
 
+The records step waits until the season's playoffs are in matchups, then runs records_season.py, which
+stops with exit 2 (logged as skip) until ESPN has final ranks and the final is stored. A finished season
+with no records rows gets them on a Thursday run whose scores step didn't fail (Tuesday's run has the
+final, Thursday's its stat corrections too): records_season.py --apply inserts them as rockwood_writer,
+which may INSERT into records but not UPDATE or DELETE it, and leaves scripts/records_<S>.sql and its
+rollback. A heads-up post names the champion and the sacko, when a Tuesday run finds the season over and
+again when the rows go in. After that each run in season checks the stored rows against the games and
+ESPN; rows that differ are a FAIL (fix them by hand with records_season.py --sql). A season still
+unfinished after January 31 is a FAIL too. Out of season the step runs only while the season has no rows.
+
 One line per step per run goes to weekly_maintenance.log (gitignored). Each step's full output is
 kept in maintenance_output/ (gitignored) for when a guardrail trips.
 
 Exit code: 0 if every step passed or was skipped; otherwise the sum of 1 (feed), 2 (scores),
-4 (waivers), 8 (backup), 16 (analyze), 32 (teams), 64 (standings) for the steps that failed.
+4 (waivers), 8 (backup), 16 (analyze), 32 (teams), 64 (standings), 128 (records) for the steps that
+failed.
 
 Notifications (optional, set in .env; nothing is sent when unset):
 	NOTIFY_WEBHOOK_URL  Discord or Slack incoming webhook (or an ntfy topic URL). Posted when a
 	                    step fails, or when the last fully successful run is over STALE_DAYS old.
-	                    A clean run that let a new empty slot or trade FAAB through posts one line.
+	                    A clean run that let a new empty slot or trade FAAB through, or that found
+	                    the season over or inserted its records rows, posts one line.
 	HEALTHCHECK_URL     healthchecks.io-style ping URL: pinged on success, URL + "/fail" on
 	                    failure. Its own schedule alerts you if the task stops running at all.
 	Message text is this run's log lines with every .env value replaced by [redacted].
@@ -78,7 +92,8 @@ from espn_raw import RAW_DIR, load_archived  # noqa: E402
 PYTHON = sys.executable
 LOG = os.path.join(HERE, "weekly_maintenance.log")
 OUTPUT_DIR = os.path.join(HERE, "maintenance_output")
-STEP_BITS = {"feed": 1, "scores": 2, "waivers": 4, "backup": 8, "analyze": 16, "teams": 32, "standings": 64}
+STEP_BITS = {"feed": 1, "scores": 2, "waivers": 4, "backup": 8, "analyze": 16, "teams": 32, "standings": 64,
+             "records": 128}
 
 REG_SEASON_WEEKS = 13          # weeks 14+ are playoffs (matches espn_import.py)
 STARTERS_PER_TEAM = 9
@@ -89,6 +104,10 @@ MAX_NEW_TRANSACTIONS = 150     # busiest week on record is 47
 MAX_TEAMLESS = 0.02            # league rows (box score, transaction, draft) with no NFL team; ~0.5% at launch
 MAX_TEAM_DELETES = 0.02        # share of the season's stored player_team_weeks rows one run may remove
 MIN_PLAYERS_KEPT = 0.9         # players (team now) rows a run must keep, against those stored
+RECORDS_SCRIPT = os.path.join("scripts", "records_season.py")
+CLOSE_OUT_WEEKDAY = 3          # Thursday: a finished season's records rows wait for its stat corrections
+CLOSE_OUT_BY = (1, 31)         # a season still unfinished after this month and day (next year) is a FAIL
+SUMMARY = re.compile(r"^Summary: (.+)$", re.M)     # records_season.py's last line
 
 # The only importer warning the scores step lets through (espn_import.py, box scores)
 EMPTY_SLOT = re.compile(r"box wk(\d+) team (\d+): (\d+) starters \(expected 9\) \u2014 empty lineup slot\(s\)\.")
@@ -677,6 +696,57 @@ def step_standings(season, accept):
 	return True
 
 
+def records_due(today, scores_ok):
+	"""Whether this run may insert a finished season's records rows: a Thursday run whose scores step didn't
+	fail. Tuesday's run has the final; Thursday's also has its stat corrections."""
+	return today.weekday() == CLOSE_OUT_WEEKDAY and scores_ok
+
+
+def check_records(code, out, season, today, wait):
+	"""(status, detail, heads-up line or None) for a records_season.py run. wait: when the rows go in, if
+	this run didn't --apply ("Thursday's run"); None if it did."""
+	found = SUMMARY.findall(out)
+	summary = found[-1].strip() if found else None
+	if code == 2:    # not finished
+		if today > date(season + 1, *CLOSE_OUT_BY):
+			return "FAIL", f"{season} still has no final standings: {last_line(out)}", None
+		return "skip", last_line(out), None
+	if code not in (0, 3, 4) or summary is None:
+		return "FAIL", f"exit={code}: {last_line(out)}", None
+	if code == 3:    # stored rows differ from the games or ESPN
+		return "FAIL", f"{summary} | fix by hand: scripts\\records_season.py --season {season} --sql", None
+	if code == 4:    # finished, no rows yet
+		if wait is None:
+			return "FAIL", f"--apply exit=4: {summary}", None
+		return "ok", f"{summary} | the rows go in on {wait}", f"records: {summary}; the rows go in on {wait}"
+	if ": inserted " in summary:
+		undo = f"scripts\\rollback_records_{season}.sql"
+		return "ok", f"{summary} | undo, as postgres: {undo}", f"records: {summary} (undo, as postgres: {undo})"
+	return "ok", summary, None
+
+
+def step_records(season, today, scores_ok):
+	recorded = query("SELECT count(*) n FROM records WHERE season = $1", season)[0]["n"]
+	if recorded and not in_season(today, season):
+		log("records", "skip", f"off-season ({season} has its {recorded} rows)")
+		return True
+	if not query("SELECT EXISTS (SELECT 1 FROM matchups WHERE season = $1 AND is_playoffs) AS x", season)[0]["x"]:
+		log("records", "skip", f"{season} playoffs not in matchups yet")
+		return True
+	if records_due(today, scores_ok):
+		wait, extra = None, ["--apply"]
+	else:
+		wait = "Thursday's run" if today.weekday() != CLOSE_OUT_WEEKDAY else "next Thursday's run (scores failed)"
+		extra = []
+	code, out = run("records", "apply" if extra else "check",
+	                [RECORDS_SCRIPT, "--season", str(season), *extra], timeout=600)
+	status, detail, heads_up = check_records(code, out, season, today, wait)
+	log("records", status, detail)
+	if heads_up:
+		HEADS_UP.append(heads_up)
+	return status != "FAIL"
+
+
 def step_backup():
 	code, out = run("backup", "run", ["nightly_backup.py", "--push"])
 	if code:
@@ -762,7 +832,9 @@ def main():
 	else:
 		for step in ("scores", "waivers", "teams", "standings"):
 			log(step, "skip", f"off-season ({season} season)")
-	steps += [("backup", step_backup), ("analyze", step_analyze)]    # analyze stays last
+	# records before backup, so the dump has a season's rows the day they go in; analyze stays last
+	steps += [("records", lambda: step_records(season, today, "scores" not in failed)),
+	          ("backup", step_backup), ("analyze", step_analyze)]
 	for name, fn in steps:
 		try:
 			ok = fn()

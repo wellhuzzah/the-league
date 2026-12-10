@@ -370,3 +370,19 @@ COMMIT;
 -- Applied by scripts\pg_trgm.sql. Undo: scripts\rollback_pg_trgm.sql.
 
 CREATE EXTENSION IF NOT EXISTS pg_trgm;
+
+-- ===========================================================================
+-- 14. Season close-out by the maintenance run   (2026-12-10)
+-- ===========================================================================
+-- weekly_maintenance.py's records step inserts a finished season's records rows on the Thursday run
+-- after the final (scripts\records_season.py --apply, as rockwood_writer). rockwood_writer may INSERT
+-- into records, never UPDATE or DELETE: the run can add a season once but can't change or remove a
+-- stored row, so fixes stay by hand as postgres (records_season.py --sql). The unique key makes a
+-- second insert of a season (two runs at once) fail instead of doubling its rows.
+-- Applied by scripts\records_writer_insert.sql. Undo: scripts\rollback_records_writer_insert.sql.
+
+BEGIN;
+ALTER TABLE records ADD CONSTRAINT records_season_team_key UNIQUE (season, team_id);
+GRANT INSERT ON records TO rockwood_writer;
+GRANT USAGE ON SEQUENCE records_id_seq TO rockwood_writer;
+COMMIT;

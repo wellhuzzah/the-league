@@ -1,7 +1,7 @@
 r"""
 scripts/records_season.py: a season's records rows built from its games and ESPN's final ranks, the
-data-fix SQL for stored rows that differ, and the INSERT (and its rollback) for a season just finished.
-No database or ESPN.
+data-fix SQL for stored rows that differ, the INSERT (and its rollback) for a season just finished, and
+what --apply runs and leaves behind. No database or ESPN.
 
 	venv\Scripts\python.exe -B -m unittest tests.test_records_season -v
 """
@@ -14,8 +14,9 @@ from decimal import Decimal
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(os.path.dirname(HERE), "scripts"))
 
-from records_season import (NotFinished, Untrusted, build_rows, changes, espn_mismatches, fix_sql,  # noqa: E402
-                            insert_sql, literal, playoff_columns)
+from records_season import (NotFinished, Untrusted, build_rows, by_standing, changes, do_block,  # noqa: E402
+                            espn_mismatches, fix_sql, insert_body, insert_sql, literal, pair_paths,
+                            playoff_columns, summary_line)
 
 
 def games(*teams, n=13):
@@ -99,8 +100,15 @@ class PlayoffColumns(unittest.TestCase):
 		with self.assertRaisesRegex(NotFinished, "last week stored is 17"):
 			finished(THREE, ranks, final(1, 3, 1, week=14))  # e.g. only a play-in game
 
+	def test_some_ranks_still_zero_is_not_finished(self):
+		# zero is ESPN's "not yet"; the maintenance run must wait, not raise an alarm
+		with self.assertRaisesRegex(NotFinished, "final ranks for only 2 of 3 teams"):
+			finished(THREE, {1: 1, 2: 0, 3: 2})
+		with self.assertRaisesRegex(NotFinished, "final ranks for only 2 of 3 teams"):
+			finished(THREE, {1: 1, 3: 2})
+
 	def test_bad_ranks_stop(self):
-		for ranks in ({1: 1, 2: 1, 3: 3}, {1: 1, 2: 0, 3: 2}, {1: 1, 2: 2, 3: 4}):
+		for ranks in ({1: 1, 2: 1, 3: 3}, {1: 1, 2: 2, 3: 4}, {1: 2, 2: 3, 3: 4}):
 			with self.assertRaisesRegex(Untrusted, "not 1-3") as cm:
 				finished(THREE, ranks)
 			self.assertNotIsInstance(cm.exception, NotFinished)
@@ -209,6 +217,35 @@ class InsertSql(unittest.TestCase):
 		self.assertIn("RAISE EXCEPTION 'records has 2030 rows that records_2030.sql did not insert';", sql)
 		self.assertNotIn("INSERT", sql)
 		self.assertLess(sql.index("\\if :{?commit}"), sql.index("ROLLBACK;"))
+
+	def test_apply_runs_the_files_do_block(self):
+		# --apply executes this block itself; the file it then writes must carry the very same block
+		block = do_block(insert_body(2030, by_standing(self.rows)), declare="DECLARE n integer;")
+		self.assertTrue(block.startswith("DO $$\nDECLARE n integer;\nBEGIN\n\tIF EXISTS (SELECT 1 FROM records WHERE season = 2030)"))
+		self.assertTrue(block.endswith("IF n <> 3 THEN RAISE EXCEPTION 'inserted % rows, expected 3', n; END IF;\nEND $$;"))
+		self.assertIn("\nBEGIN;\n" + block + "\n\\if :{?commit}", insert_sql(2030, self.rows, applied=True))
+		self.assertNotIn("COMMIT", block)
+		self.assertNotIn("ROLLBACK", block)
+
+	def test_applied_files_say_so_and_change_nothing_else(self):
+		for undo in (False, True):
+			plain, applied = insert_sql(2030, self.rows, undo), insert_sql(2030, self.rows, undo, applied=True)
+			extra = [l for l in applied.splitlines() if l not in plain.splitlines()]
+			self.assertEqual(len(extra), 1)
+			self.assertTrue(extra[0].startswith("-- records_season.py --apply inserted the rows on "))
+			self.assertIn("This file undoes that, as postgres." if undo else "This file is the record of it", extra[0])
+			self.assertEqual([l for l in applied.splitlines() if l != extra[0]], plain.splitlines())
+
+
+class Summary(unittest.TestCase):
+	def test_last_line_names_the_state_champion_and_sacko(self):
+		rows = finished(THREE, {1: 2, 2: 3, 3: 1}, final(3, 1, 3))
+		# weekly_maintenance.check_records reads this line: tests/test_guardrails.py uses the same format
+		self.assertEqual(summary_line(2030, rows, "inserted 3 rows"), "Summary: 2030: inserted 3 rows; champion c, sacko b")
+
+	def test_pair_paths(self):
+		self.assertEqual([os.path.basename(p) for p in pair_paths(2030, "x")],
+		                 ["records_2030.sql", "rollback_records_2030.sql"])
 
 
 if __name__ == "__main__":

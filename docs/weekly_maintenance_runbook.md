@@ -149,6 +149,38 @@ OUT tags and its Playoffs tab read them. Needs the season's `espn_team_map`, whi
 **Warnings are not fatal**: a clinch type ESPN hasn't sent before is stored as sent and named in the
 output; `app/playoffs.py` (`status_tag`) treats any type other than `UNKNOWN` and `ELIMINATED` as IN.
 
+## Records step (`scripts/records_season.py`)
+
+Closes out the season. `records` has one row per team per finished season (regular-season record and
+points, final standing, champion, sacko), and those rows are what mark a season finished across the site.
+The step does nothing until the season's playoff games are in `matchups`. From then on it runs the script,
+which stops (`skip`) until ESPN has final ranks for every team and the final is stored. Once the season is
+finished and has no rows:
+
+- a **Tuesday** run logs `ready to insert 14 rows; champion …, sacko … | the rows go in on Thursday's run`
+  and posts that line as a heads-up;
+- the **Thursday** run inserts them (`--apply`), as long as its scores step didn't fail, so the final's stat
+  corrections are in. It logs and posts `inserted 14 rows; champion …, sacko … | undo, as postgres:
+  scripts\rollback_records_<season>.sql`, and leaves `scripts\records_<season>.sql` (the record of what
+  went in) next to that rollback. Commit both.
+
+`--apply` runs as `rockwood_writer`, which may INSERT into `records` but not UPDATE or DELETE it
+(`schema_v3.sql` section 14): the run can add a season once and can never change a stored row. After
+that, each in-season run checks the stored rows against the games and ESPN.
+
+| Log line | Meaning | Check |
+|---|---|---|
+| `skip … playoffs not in matchups yet` / `skip … isn't finished: …` | Normal until the final | Nothing. |
+| `FAIL … still has no final standings: …` | ESPN still has no final ranks after January 31 | ESPN's standings; `venv\Scripts\python.exe scripts\records_season.py --season <season>` says what's missing. |
+| `FAIL … stored rows differ (…) \| fix by hand: …` | The stored rows no longer agree with the games or ESPN (a late stat correction, a commissioner edit) | The script, run as shown, lists them. If ESPN is right, `--sql` writes the fix; apply it by hand as postgres. |
+| `FAIL exit=1: ERROR: …` | Something the script won't decide: ranks that aren't 1–14, records that disagree with ESPN, a tie for most points | Its message. A tie for most points is decided by hand: `--sql`, edit, apply. |
+| `FAIL exit=1: … permission denied for table records` | `rockwood_writer` can't INSERT into `records` | Apply `scripts\records_writer_insert.sql` as postgres (rehearse, then `-v commit=1`), or insert by hand with `--sql`. |
+| `FAIL exit=1: … already exists …` | `scripts\records_<season>.sql` is left from a `--sql` run by hand | Apply it, or move it aside for the next Thursday run. |
+
+To insert by hand instead (or before Thursday): `venv\Scripts\python.exe scripts\records_season.py --season
+<season> --sql`, then rehearse and apply the file as its header says. To undo an insert, run
+`scripts\rollback_records_<season>.sql` as postgres the same way.
+
 ## Backup step (`nightly_backup.py --push`)
 
 Runs every time, in or out of season, after the imports: a fresh dump, then a redacted plain-SQL copy
@@ -173,7 +205,8 @@ doesn't own on PG 16, so the function (owned by `postgres`, SECURITY DEFINER) do
 ## Notifications
 
 `NOTIFY_WEBHOOK_URL` gets a message when a step fails or when no run has fully succeeded in 8 days, and a
-one-line heads-up when a clean run lets through a newly imported empty slot or a new trade's FAAB.
+one-line heads-up when a clean run lets through a newly imported empty slot or a new trade's FAAB, finds
+the season over, or inserts its records rows.
 `HEALTHCHECK_URL` is pinged every run (`/fail` on failure), so its own schedule alerts you if the
 task stops running altogether. Its schedule should expect both runs (a Tuesday and Thursday cron), or
 the Thursday pings alone keep it green. The 8-day stale alert only fires when both runs have stopped

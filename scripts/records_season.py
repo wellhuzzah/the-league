@@ -13,8 +13,8 @@ ESPN's final rank agrees with every stored final_standing, 2009-2025 (234 rows),
 sacko have always been 1st and last. The script also checks that the champion won the season's final (its
 last WINNERS_BRACKET game) and that the runner-up lost it.
 
-Nothing here writes to the database. `records` is written by hand as postgres (rockwood_reference.md,
-"records"): rockwood_writer can't write it. The script reads the season read-only as rockwood_api and
+Only --apply (below) writes to the database; otherwise `records` is written by hand as postgres
+(rockwood_reference.md, "records"). The script reads the season read-only as rockwood_api and
 checks every team against ESPN's own mTeam (record.overall is the regular season; one call, archived to
 espn_raw/). It compares the result with the rows already stored for the season. With --sql it writes the
 data-fix script and its rollback, in the form rockwood_reference.md asks for: one transaction, every
@@ -23,13 +23,23 @@ statement checking the rows it touches.
 	venv\Scripts\python.exe scripts\records_season.py --season 2025          # report only
 	venv\Scripts\python.exe scripts\records_season.py --season 2025 --sql    # + scripts\records_2025.sql
 	                                                                         #   and rollback_records_2025.sql
+	venv\Scripts\python.exe scripts\records_season.py --season 2026 --apply  # insert a finished season's rows
 
 For a season with rows, the SQL updates the rows that differ (each UPDATE keyed by id and checking the
 row's old values). For the season just finished, which has no rows yet, it inserts every team's row, and
 the rollback deletes exactly those rows. The rows are what marks a season finished across the site
-(Seasons page, Tower), so they go in after the final: run the script after the maintenance run of the
-Thursday after the final, which picks up stat corrections. Until ESPN has final ranks (they read 0 while
-the season is on) and the final is in matchups, it reports that and stops with exit 2.
+(Seasons page, Tower), so they go in after the final, once the maintenance run of the Thursday after it
+has picked up stat corrections. Until ESPN has final ranks for every team (they read 0 while the season is
+on) and the final is in matchups, the script reports that and stops with exit 2.
+
+--apply is how that insert normally happens: weekly_maintenance.py's records step runs it on that
+Thursday. For a finished season with no rows it inserts them as DATABASE_URL's role, rockwood_writer, in
+one transaction that reads them back before committing, then writes the SQL pair as --sql would: the
+INSERT as the record of what went in, the rollback as the undo (run as postgres). rockwood_writer may
+INSERT into records but not UPDATE or DELETE it (schema_v3.sql section 14), so --apply never changes a
+stored row: if a season's rows differ it reports them and exits 3, and the fix stays a --sql run by hand.
+It stops before inserting if either file already exists (an unapplied --sql run: apply that one, or move
+it aside).
 
 The SQL rehearses by default (it ends in ROLLBACK); -v commit=1 makes it commit:
 
@@ -38,8 +48,12 @@ The SQL rehearses by default (it ends in ROLLBACK); -v commit=1 makes it commit:
 
 ESPN's per-season endpoint doesn't serve seasons before 2018, so those are checked against the newest
 archived mTeam (espn_raw\<season>\mTeam\none\, fetched through leagueHistory) without calling ESPN.
-Exit 0: rows match, the SQL was written, or a finished season is ready for --sql. 1: something it can't
-trust. 2: the season isn't finished (or its regular season isn't complete in matchups).
+
+Exit 0: the stored rows match, the SQL was written, or --apply inserted the rows. 1: something it can't
+trust, or the insert failed (nothing inserted). 2: the season isn't finished (or its regular season isn't
+complete in matchups). 3: stored rows differ (--sql writes the fix). 4: the season is finished and has no
+rows yet (--sql or --apply). After 0, 3 and 4 the last line starts "Summary: " (what it found, then the
+champion and the sacko), which the maintenance run logs.
 """
 
 import argparse
@@ -83,6 +97,8 @@ FINAL = """
 	FROM matchups
 	WHERE season = $1 AND playoff_tier = 'WINNERS_BRACKET'
 	  AND week = (SELECT max(week) FROM matchups WHERE season = $1 AND playoff_tier = 'WINNERS_BRACKET')"""
+
+STORED = f"SELECT id, team_id, {', '.join(COLUMNS)} FROM records WHERE season = $1"
 
 
 class Untrusted(Exception):
@@ -138,6 +154,8 @@ def playoff_columns(rows, ranks, final, last_week):
 	got = sorted(ranks.get(t) or 0 for t in rows)
 	if not any(got):
 		raise NotFinished("ESPN has no final ranks yet (rankCalculatedFinal is 0 until the season is over)")
+	if 0 in got:
+		raise NotFinished(f"ESPN has final ranks for only {n - got.count(0)} of {n} teams so far")
 	if got != list(range(1, n + 1)):
 		raise Untrusted(f"ESPN's final ranks are not 1-{n}: {got}")
 	if not final:
@@ -212,15 +230,16 @@ def backup_line(season):
 	        f"-f backups\\records_{season}_{date.today():%Y%m%d}.dump")
 
 
+def do_block(body, declare=""):
+	"""A script's DO block: body's statements, each raising on anything unexpected."""
+	return "\n".join(["DO $$", *([declare] if declare else []), "BEGIN", *body, "END $$;"])
+
+
 def transaction(head, body, declare=""):
 	return "\n".join(head + [
 		"\\set ON_ERROR_STOP on",
 		"BEGIN;",
-		"DO $$",
-		*([declare] if declare else []),
-		"BEGIN",
-		*body,
-		"END $$;",
+		do_block(body, declare),
 		"\\if :{?commit}",
 		"COMMIT;",
 		"\\echo 'Committed.'",
@@ -262,19 +281,45 @@ def fix_sql(season, owners, fixes, undo=False):
 	return transaction(head, body)
 
 
-def insert_sql(season, rows, undo=False):
-	"""The INSERT of a finished season's rows, or (undo=True) the DELETE of exactly those rows."""
+def by_standing(rows):
+	"""[(team_id, row)], the champion first."""
+	return sorted(rows.items(), key=lambda x: x[1]["final_standing"])
+
+
+def insert_body(season, ordered):
+	"""The DO block's statements that insert ordered ([(team_id, row)]). They stop if the season already has
+	rows, and unless every row went in."""
+	n = len(ordered)
+	values = ",\n".join(
+		f"\t\t({season}, {team_id}, " + ", ".join(literal(r[c]) for c in COLUMNS) + ")" for team_id, r in ordered)
+	return [
+		f"\tIF EXISTS (SELECT 1 FROM records WHERE season = {season}) THEN\n"
+		f"\t\tRAISE EXCEPTION 'records already has rows for {season}';\n"
+		f"\tEND IF;",
+		f"\tINSERT INTO records (season, team_id, {', '.join(COLUMNS)})\n\tVALUES\n{values};",
+		f"\tGET DIAGNOSTICS n = ROW_COUNT;\n"
+		f"\tIF n <> {n} THEN RAISE EXCEPTION 'inserted % rows, expected {n}', n; END IF;",
+	]
+
+
+def insert_sql(season, rows, undo=False, applied=False):
+	"""The INSERT of a finished season's rows, or (undo=True) the DELETE of exactly those rows. applied: --apply
+	has just inserted them, so the INSERT is the record of what went in and the DELETE is the undo."""
 	name = f"rollback_records_{season}.sql" if undo else f"records_{season}.sql"
 	other = f"records_{season}.sql" if undo else f"rollback_records_{season}.sql"
 	n = len(rows)
-	ordered = sorted(rows.items(), key=lambda x: x[1]["final_standing"])
+	ordered = by_standing(rows)
 	head = [
 		f"-- {name}: {'delete' if undo else 'insert'} the {n} records rows of {season}"
 		+ (f", which scripts\\{other} inserted." if undo else ", the season just finished."),
 		f"-- Generated {date.today()} by scripts/records_season.py from the season's games and ESPN's mTeam",
 		"-- (W-L-T and PF/PA agreed; final_standing is ESPN's rankCalculatedFinal, and the champion won the final).",
-		*run_lines(name),
 	]
+	if applied:
+		head.append(f"-- records_season.py --apply inserted the rows on {date.today()} as rockwood_writer (weekly maintenance). "
+		            + ("This file undoes that, as postgres." if undo else
+		               "This file is the record of it: run again, it stops, since the rows exist."))
+	head += run_lines(name)
 	if undo:
 		head.append(f"-- It stops if any of the rows has changed since, or if {season} has rows the insert didn't write.")
 	else:
@@ -302,16 +347,7 @@ def insert_sql(season, rows, undo=False):
 			f"\t\tRAISE EXCEPTION 'records has {season} rows that {other} did not insert';\n"
 			f"\tEND IF;")
 	else:
-		values = ",\n".join(
-			f"\t\t({season}, {team_id}, " + ", ".join(literal(r[c]) for c in COLUMNS) + ")" for team_id, r in ordered)
-		body = [
-			f"\tIF EXISTS (SELECT 1 FROM records WHERE season = {season}) THEN\n"
-			f"\t\tRAISE EXCEPTION 'records already has rows for {season}';\n"
-			f"\tEND IF;",
-			f"\tINSERT INTO records (season, team_id, {', '.join(COLUMNS)})\n\tVALUES\n{values};",
-			f"\tGET DIAGNOSTICS n = ROW_COUNT;\n"
-			f"\tIF n <> {n} THEN RAISE EXCEPTION 'inserted % rows, expected {n}', n; END IF;",
-		]
+		body = insert_body(season, ordered)
 	return transaction(head, body, declare="DECLARE n integer;")
 
 
@@ -359,11 +395,27 @@ async def load(season):
 				  AND winner_team_id IS NULL AND home_score <> away_score""", season)
 			final = [dict(r) for r in await conn.fetch(FINAL, season)]
 			last_week = await conn.fetchval("SELECT max(week) FROM matchups WHERE season = $1", season)
-			stored = [dict(r) for r in await conn.fetch(
-				f"SELECT id, team_id, {', '.join(COLUMNS)} FROM records WHERE season = $1", season)]
+			stored = [dict(r) for r in await conn.fetch(STORED, season)]
 	finally:
 		await conn.close()
 	return team_map, reg_weeks, games, open_games, final, last_week, stored
+
+
+async def insert_rows(season, rows):
+	"""Insert a finished season's rows as DATABASE_URL's role (rockwood_writer: INSERT on records, no UPDATE or
+	DELETE), in one transaction that reads them back and rolls back unless they are exactly as built."""
+	url = os.getenv("DATABASE_URL")
+	if not url:
+		raise Untrusted("DATABASE_URL is not set in .env")
+	conn = await asyncpg.connect(url, ssl=False)
+	try:
+		async with conn.transaction():
+			await conn.execute(do_block(insert_body(season, by_standing(rows)), declare="DECLARE n integer;"))
+			back = [dict(r) for r in await conn.fetch(STORED, season)]
+			if changes(rows, back):
+				raise Untrusted("the inserted rows read back differently, so the insert was rolled back")
+	finally:
+		await conn.close()
 
 
 def report(rows, fixes, stored):
@@ -377,25 +429,41 @@ def report(rows, fixes, stored):
 		      f"{r['points_against']:>8}  {'*' if r['most_points'] else ' '}   {title:8}  {status}")
 
 
-def write_pair(season, make):
-	"""Write make(undo=False) to scripts\\records_<season>.sql and make(undo=True) to its rollback."""
-	for undo in (False, True):
-		path = os.path.join(ROOT, "scripts", f"{'rollback_' if undo else ''}records_{season}.sql")
+def pair_paths(season, sql_dir):
+	"""records_<season>.sql and its rollback, in sql_dir."""
+	return [os.path.join(sql_dir, f"{'rollback_' if undo else ''}records_{season}.sql") for undo in (False, True)]
+
+
+def write_pair(paths, make):
+	"""Write make(undo=False) and make(undo=True) to paths, or neither if one of them exists."""
+	for path in paths:
 		if os.path.exists(path):
 			sys.exit(f"ERROR: {path} already exists; move it aside first")
-	for undo in (False, True):
-		path = os.path.join(ROOT, "scripts", f"{'rollback_' if undo else ''}records_{season}.sql")
+	for path, undo in zip(paths, (False, True)):
 		with open(path, "w", encoding="utf-8", newline="\n") as f:
 			f.write(make(undo=undo))
 		print(f"Wrote {path}")
 
 
+def summary_line(season, rows, state):
+	"""The last line, which weekly_maintenance.py logs: what the run found, then the champion and the sacko."""
+	champion = next(r["owner"] for r in rows.values() if r["championship"])
+	sacko = next(r["owner"] for r in rows.values() if r["sacko"])
+	return f"Summary: {season}: {state}; champion {champion}, sacko {sacko}"
+
+
 def main():
 	ap = argparse.ArgumentParser(description="Check a season's records rows against its games and ESPN, "
 	                                         "and write the SQL to fix them or, for the season just "
-	                                         "finished, to insert them.")
+	                                         "finished, to insert them (--apply inserts them).")
 	ap.add_argument("--season", type=int, required=True)
-	ap.add_argument("--sql", action="store_true", help="write scripts\\records_<season>.sql and its rollback")
+	mode = ap.add_mutually_exclusive_group()
+	mode.add_argument("--sql", action="store_true", help="write scripts\\records_<season>.sql and its rollback")
+	mode.add_argument("--apply", action="store_true",
+	                  help="insert the rows of a finished season that has none, as DATABASE_URL's role, then "
+	                       "write the SQL pair as the record and the undo")
+	ap.add_argument("--sql-dir", default=os.path.join(ROOT, "scripts"),
+	                help="where --sql and --apply write the pair (default scripts\\)")
 	args = ap.parse_args()
 	season = args.season
 
@@ -418,35 +486,58 @@ def main():
 	except NotFinished as e:
 		print(f"{season} isn't finished: {e}."
 		      + (f"\nNote: records already has {len(stored)} rows for {season}." if stored else ""))
-		sys.exit(2)
+		return 2
 	except Untrusted as e:
 		sys.exit(f"ERROR: {season}: {e}")
 
 	print(f"=== records {season}: {len(rows)} teams, {reg_weeks} regular-season weeks, "
 	      f"agrees with {source}, final in week {final[0]['week']} ===")
 	report(rows, fixes, stored)
+	paths = pair_paths(season, args.sql_dir)
 	if not stored:
+		if args.apply:
+			taken = [p for p in paths if os.path.exists(p)]
+			if taken:
+				sys.exit(f"ERROR: {season}: {taken[0]} already exists (an --sql run not applied?): apply it or "
+				         "move it aside. Nothing inserted.")
+			try:
+				asyncio.run(insert_rows(season, rows))
+			except Exception as e:  # the transaction rolled back, or never began
+				sys.exit(f"ERROR: {season}: the insert failed, nothing inserted: {type(e).__name__}: {e}")
+			print(f"\nInserted the {len(rows)} rows of {season}: the site now shows the season as finished.")
+			write_pair(paths, lambda undo: insert_sql(season, rows, undo, applied=True))
+			print(summary_line(season, rows, f"inserted {len(rows)} rows"))
+			return 0
 		print(f"\n{season} has no records rows yet; these {len(rows)} are ready to insert. Inserting them "
 		      "marks the season finished across the site.")
 		if not args.sql:
-			print("Run again with --sql to write the INSERT and its rollback.")
-			return
-		write_pair(season, lambda undo: insert_sql(season, rows, undo))
+			print("Run again with --sql to write the INSERT and its rollback, or with --apply to insert them.")
+			print(summary_line(season, rows, f"ready to insert {len(rows)} rows"))
+			return 4
+		write_pair(paths, lambda undo: insert_sql(season, rows, undo))
 		print("Rehearse it, back up records, apply with -v commit=1, then run this script again (it should say "
 		      "the rows match) and venv\\Scripts\\python.exe -B -m unittest tests.test_records_audit -v")
-		return
+		print(summary_line(season, rows, "INSERT written"))
+		return 0
 	if not fixes:
 		print(f"\nThe stored {season} rows already match. Nothing to write.")
-		return
+		print(summary_line(season, rows, f"the {len(stored)} stored rows match"))
+		return 0
 	print(f"\n{len(fixes)} of {len(stored)} stored rows differ.")
+	columns = sorted({c for _, diff in fixes for c in diff}, key=COLUMNS.index)
+	state = f"{len(fixes)} of {len(stored)} stored rows differ ({', '.join(columns)})"
 	if not args.sql:
-		print("Run again with --sql to write the fix and its rollback.")
-		return
+		print("Run again with --sql to write the fix and its rollback, then apply it by hand as postgres"
+		      + (" (--apply never changes stored rows)." if args.apply else "."))
+		print(summary_line(season, rows, state))
+		return 3
 	owners = {t: r["owner"] for t, r in rows.items()}
-	write_pair(season, lambda undo: fix_sql(season, owners, fixes, undo))
+	write_pair(paths, lambda undo: fix_sql(season, owners, fixes, undo))
 	print("Rehearse it, back up records, apply with -v commit=1, then run "
 	      "venv\\Scripts\\python.exe -B -m unittest tests.test_records_audit -v")
+	print(summary_line(season, rows, f"fix for {len(fixes)} rows written"))
+	return 0
 
 
 if __name__ == "__main__":
-	main()
+	sys.exit(main())

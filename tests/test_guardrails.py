@@ -16,7 +16,7 @@ import os
 import shutil
 import tempfile
 import unittest
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from unittest import mock
 
 import weekly_maintenance as wm
@@ -432,6 +432,128 @@ class Standings(unittest.TestCase):
 	def test_missing_warnings_line_is_unreadable(self):
 		with self.assertRaisesRegex(wm.Unreadable, "warnings"):
 			wm.check_standings(swap(self.out, "No warnings.\n", ""), 2026, 14, None)
+
+
+# --------------------------------------------------------------------------- #
+# records (scripts/records_season.py): the season's final standings
+# --------------------------------------------------------------------------- #
+# Endings of records_season.py runs; the Summary line format is tested in tests/test_records_season.py
+OUT_INSERTED = ("Inserted the 14 rows of 2026: the site now shows the season as finished.\nWrote x\nWrote y\n"
+                "Summary: 2026: inserted 14 rows; champion Ann, sacko Bob\n")
+OUT_MATCH = ("The stored 2026 rows already match. Nothing to write.\n"
+             "Summary: 2026: the 14 stored rows match; champion Ann, sacko Bob\n")
+OUT_READY = "Run again with --sql ...\nSummary: 2026: ready to insert 14 rows; champion Ann, sacko Bob\n"
+OUT_DIFFER = ("Run again with --sql ...\n"
+              "Summary: 2026: 1 of 14 stored rows differ (final_standing, sacko); champion Ann, sacko Bob\n")
+OUT_NOT_FINISHED = "2026 isn't finished: ESPN has no final ranks yet (rankCalculatedFinal is 0 until the season is over).\n"
+OUT_ERROR = "ERROR: 2026: ESPN's final ranks are not 1-14: [1, 1, 3]\n"
+TUE, THU = date(2027, 1, 5), date(2027, 1, 7)     # the 2026 final ends Monday 2027-01-04
+
+
+class Records(unittest.TestCase):
+	def test_due_on_a_thursday_whose_scores_step_passed(self):
+		self.assertEqual([wm.records_due(TUE, True), wm.records_due(THU, True), wm.records_due(THU, False)],
+		                 [False, True, False])
+
+	def test_insert_is_ok_and_posts_the_undo(self):
+		undo = "undo, as postgres: scripts\\rollback_records_2026.sql"
+		self.assertEqual(wm.check_records(0, OUT_INSERTED, 2026, THU, None),
+		                 ("ok", f"2026: inserted 14 rows; champion Ann, sacko Bob | {undo}",
+		                  f"records: 2026: inserted 14 rows; champion Ann, sacko Bob ({undo})"))
+
+	def test_rows_that_match_are_ok_and_quiet(self):
+		self.assertEqual(wm.check_records(0, OUT_MATCH, 2026, THU, None),
+		                 ("ok", "2026: the 14 stored rows match; champion Ann, sacko Bob", None))
+
+	def test_finished_season_before_thursday_posts_when_the_rows_go_in(self):
+		self.assertEqual(wm.check_records(4, OUT_READY, 2026, TUE, "Thursday's run"),
+		                 ("ok", "2026: ready to insert 14 rows; champion Ann, sacko Bob | the rows go in on Thursday's run",
+		                  "records: 2026: ready to insert 14 rows; champion Ann, sacko Bob; the rows go in on Thursday's run"))
+
+	def test_apply_that_inserted_nothing_fails(self):
+		self.assertEqual(wm.check_records(4, OUT_READY, 2026, THU, None)[0], "FAIL")
+
+	def test_not_finished_is_a_skip_through_january(self):
+		self.assertEqual(wm.check_records(2, OUT_NOT_FINISHED, 2026, date(2027, 1, 31), None),
+		                 ("skip", OUT_NOT_FINISHED.strip(), None))
+
+	def test_not_finished_after_january_fails(self):
+		self.assertEqual(wm.check_records(2, OUT_NOT_FINISHED, 2026, date(2027, 2, 2), "Thursday's run"),
+		                 ("FAIL", "2026 still has no final standings: " + OUT_NOT_FINISHED.strip(), None))
+
+	def test_rows_that_differ_fail_and_name_the_fix(self):
+		self.assertEqual(wm.check_records(3, OUT_DIFFER, 2026, TUE, "Thursday's run"),
+		                 ("FAIL", "2026: 1 of 14 stored rows differ (final_standing, sacko); champion Ann, sacko Bob"
+		                          " | fix by hand: scripts\\records_season.py --season 2026 --sql", None))
+
+	def test_errors_and_unreadable_output_fail(self):
+		self.assertEqual(wm.check_records(1, OUT_ERROR, 2026, THU, None), ("FAIL", "exit=1: " + OUT_ERROR.strip(), None))
+		self.assertEqual(wm.check_records(0, "no summary\n", 2026, THU, None), ("FAIL", "exit=0: no summary", None))
+		self.assertEqual(wm.check_records(5, OUT_MATCH, 2026, THU, None)[0], "FAIL")
+
+
+class RecordsStep(unittest.TestCase):
+	"""step_records with the database, the script and the log replaced by stubs."""
+
+	def setUp(self):
+		self.calls, self.lines = [], []
+		self.recorded, self.playoffs, self.result = 0, True, (0, OUT_MATCH)
+
+		def query(sql, *args):
+			if "FROM records" in sql:
+				return [{"n": self.recorded}]
+			if "is_playoffs" in sql:
+				return [{"x": self.playoffs}]
+			raise AssertionError(f"unexpected query: {sql}")
+
+		def run(step, label, args, timeout=1800):
+			self.calls.append((label, args))
+			return self.result
+
+		for p in (mock.patch.object(wm, "query", query), mock.patch.object(wm, "run", run),
+		          mock.patch.object(wm, "log", lambda step, status, detail: self.lines.append((step, status, detail))),
+		          mock.patch.object(wm, "HEADS_UP", [])):
+			p.start()
+			self.addCleanup(p.stop)
+
+	def test_thursday_inserts(self):
+		self.result = (0, OUT_INSERTED)
+		self.assertTrue(wm.step_records(2026, THU, True))
+		self.assertEqual(self.calls, [("apply", [wm.RECORDS_SCRIPT, "--season", "2026", "--apply"])])
+		self.assertEqual([l[1] for l in self.lines], ["ok"])
+		self.assertEqual(len(wm.HEADS_UP), 1)
+
+	def test_tuesday_only_checks(self):
+		self.result = (4, OUT_READY)
+		self.assertTrue(wm.step_records(2026, TUE, True))
+		self.assertEqual(self.calls, [("check", [wm.RECORDS_SCRIPT, "--season", "2026"])])
+		self.assertTrue(wm.HEADS_UP[0].endswith("the rows go in on Thursday's run"))
+
+	def test_thursday_after_a_failed_scores_step_only_checks(self):
+		self.result = (4, OUT_READY)
+		self.assertTrue(wm.step_records(2026, THU, False))
+		self.assertEqual(self.calls[0][0], "check")
+		self.assertTrue(self.lines[0][2].endswith("the rows go in on next Thursday's run (scores failed)"))
+
+	def test_no_script_run_before_the_playoffs(self):
+		self.playoffs = False
+		self.assertTrue(wm.step_records(2026, date(2026, 12, 10), True))
+		self.assertEqual((self.calls, [l[1] for l in self.lines]), ([], ["skip"]))
+
+	def test_off_season_with_rows_skips(self):
+		self.recorded = 14
+		self.assertTrue(wm.step_records(2026, date(2027, 3, 4), True))
+		self.assertEqual((self.calls, [l[1] for l in self.lines]), ([], ["skip"]))
+
+	def test_off_season_without_rows_keeps_trying(self):
+		self.result = (0, OUT_INSERTED)
+		self.assertTrue(wm.step_records(2026, date(2027, 2, 4), True))    # a Thursday
+		self.assertEqual(self.calls[0][0], "apply")
+
+	def test_rows_that_differ_fail_the_step(self):
+		self.recorded, self.result = 14, (3, OUT_DIFFER)
+		self.assertFalse(wm.step_records(2026, date(2027, 1, 12), True))
+		self.assertEqual([l[1] for l in self.lines], ["FAIL"])
 
 
 # --------------------------------------------------------------------------- #
