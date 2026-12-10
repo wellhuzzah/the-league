@@ -134,17 +134,17 @@ class Highlights(unittest.TestCase):
 	def labels(self, games):
 		return dict(lr.highlights([lr.game(r, OWNERS) for r in games]))
 
-	def test_toilet_bowl_counts_only_for_high_and_low(self):
+	def test_the_toilet_bowl_counts_for_none_of_them(self):
 		got = self.labels([row(1, 2, 100, 90, "WINNERS_BRACKET"), row(3, 4, 95, 94, "WINNERS_CONSOLATION_LADDER"),
 		                   row(5, 6, 160, 159.9, "LOSERS_CONSOLATION_LADDER"), row(7, 8, 130, 10, "LOSERS_CONSOLATION_LADDER")])
-		self.assertEqual(got, {"High score": "eve, 160.0", "Low score": "hal, 10.0",
+		self.assertEqual(got, {"High score": "ann, 100.0", "Low score": "bob, 90.0",
 		                       "Closest game": "cat beat dan by 1.0", "Biggest blowout": "ann beat bob by 10.0",
-		                       "Heartbreaker": "dan lost with 94.0, the week's 6th-best score",
-		                       "Ugly win": "cat won with 95.0, the week's 5th-best score"})
+		                       "Heartbreaker": "dan lost with 94.0, the week's 3rd-best score",
+		                       "Ugly win": "cat won with 95.0, the week's 2nd-best score"})
 
-	def test_one_game_is_not_every_award(self):
+	def test_a_play_in_week_has_no_highlights(self):
 		got = self.labels([row(1, 2, 110.8, 75.9, "WINNERS_BRACKET"), row(3, 4, 100.3, 39.2, "LOSERS_CONSOLATION_LADDER")])
-		self.assertEqual(list(got), ["High score", "Low score"])
+		self.assertEqual(got, {})
 
 	def test_blowout_needs_both_scores_and_ugly_win_a_loser_who_scored(self):
 		got = self.labels([row(1, 2, 100, 0), row(3, 4, 90, 80), row(5, 6, 85, 50)])
@@ -167,6 +167,20 @@ class Playoffs(unittest.TestCase):
 		                                seeds_through=13))
 		self.assertIn("**Next week, Play-in:** #8 t9 v #9 t10 (#1–#7 have byes)", text)
 		self.assertTrue(text.startswith("**Rockwood · 2025 Week 13**\n"))
+
+	def test_play_in_week(self):
+		self.assertEqual(lr.recap(2025, 14, week_2025(14)), "\n".join([
+			"**Rockwood · 2025 Week 14 · Play-in**",
+			"",
+			"__Play-in__",
+			"**#8 t9 110.8** – 75.9 #9 t10",
+			"",
+			"__Toilet bowl__",
+			"**t3 101.5** – 99.0 t13",
+			"",
+			"**Next week, Quarterfinals:** #1 t4 v #8 t9 · #2 t7 v #7 t8 · #3 t14 v #6 t12 · #4 t11 v #5 t6",
+			"<https://theleague.letsfriggen.party/seasons/2025>",
+		]))
 
 	def test_quarterfinals(self):
 		text = lr.recap(2025, 15, week_2025(15))

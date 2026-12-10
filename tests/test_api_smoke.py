@@ -338,12 +338,32 @@ class ApiSmoke(unittest.TestCase):
 		self.assertLessEqual(abs(sum(r["luck"] for r in career)), 0.005 * len(career) + 1e-9)
 		self.assertEqual(sum(r["seasons"] for r in career), team_seasons)
 
+	@staticmethod
+	def toilet_games():
+		"""(season, week, team_id) of every toilet bowl game, read from the database: no route gives every
+		game's tier for a season."""
+		import asyncpg
+
+		async def fetch():
+			conn = await asyncpg.connect(API_URL, ssl=False)
+			try:
+				async with conn.transaction(readonly=True):
+					return await conn.fetch("SELECT season, week, team_id FROM team_games "
+					                        "WHERE playoff_tier = 'LOSERS_CONSOLATION_LADDER'")
+			finally:
+				await conn.close()
+		return {(int(r["season"]), r["week"], r["team_id"]) for r in asyncio.run(fetch())}
+
 	def test_awards_agree_with_the_season_page(self):
-		# The Awards tab sits under the Season page's stamps: high and low score, MVP and the most
-		# bullshit team must be the stamps' picks (SeasonPage.jsx: the first of equals in list order).
-		# A team's points started over the regular season are its scores less league adjustments.
+		# The Awards tab sits under the Season page's stamps: MVP and the most bullshit team must be the
+		# stamps' picks (SeasonPage.jsx: the first of equals in list order). High and low score are the
+		# stamps' picks too, but among games that aren't toilet bowl games: the stamps count those, the
+		# awards don't. A team's points started over the regular season are its scores less league
+		# adjustments.
 		get = lambda url: json.load(urllib.request.urlopen(self.base + url, timeout=60))
 		player_awards = ("mvp", "waiver_mvp", "draft_steal", "draft_bust", "benchwarmer", "sharpest", "coulda_won")
+		toilet = self.toilet_games()
+		self.assertTrue(toilet)
 		for s in get("/seasons/"):
 			year = s["season"]
 			page, got = get(f"/seasons/{year}"), get(f"/seasons/{year}/awards")
@@ -351,8 +371,9 @@ class ApiSmoke(unittest.TestCase):
 			with self.subTest(season=year):
 				self.assertEqual(got["in_progress"], s["in_progress"])
 				weekly = page["weekly_scores"]
+				counted = [r for r in weekly if (year, r["week"], r["team_id"]) not in toilet]
 				for key, pick in (("high_score", max), ("low_score", min)):
-					first = next(r for r in weekly if r["score"] == pick(r["score"] for r in weekly))
+					first = next(r for r in counted if r["score"] == pick(r["score"] for r in counted))
 					self.assertEqual((a[key]["week"], a[key]["owner"], a[key]["score"]),
 									 (first["week"], first["owner"], first["score"]), key)
 				luck = page["luck"]

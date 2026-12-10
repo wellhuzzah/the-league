@@ -11,12 +11,13 @@ Without --week: the season's newest stored week. Without --season: the current o
 The recap is the week's results, winner first and the highest winning score first. In the playoffs the
 winners bracket comes first, under its round name (Play-in, Quarterfinals, Semifinals, Final, from
 app/playoffs.py as on the site's Playoffs tab) and with seeds, then the consolation games, then the toilet
-bowl, and the final's winner is named champion. Then six highlights by the Awards tab's rules: high and low
-score count every game; closest game, biggest blowout, heartbreaker (the highest losing score) and ugly win
-(the lowest winning score) leave out the toilet bowl and ties, a blowout needs both teams to have scored and
-an ugly win a loser who scored. From the last regular-season week on, next week's playoff games once they
-are set. Last, a link to the season's page. A score that includes a league score adjustment has an
-asterisk, as on the site.
+bowl, and the final's winner is named champion. Then six highlights by the Awards tab's rules, none of which
+counts the toilet bowl: high and low score, then closest game, biggest blowout, heartbreaker (the highest
+losing score) and ugly win (the lowest winning score), which leave out ties too; a blowout needs both teams
+to have scored and an ugly win a loser who scored. A week with one game besides the toilet bowl (the
+play-in) has no highlights. From the last regular-season week on, next week's playoff games once they are
+set. Last, a link to the season's page. A score that includes a league score adjustment has an asterisk,
+as on the site.
 
 --auto is weekly_maintenance.py's recap step, run in season after a scores step that didn't fail. It posts
 each stored week newer than the last one posted (league_recap.state, gitignored; at most the newest
@@ -130,13 +131,15 @@ def names(sides):
 
 
 def highlights(games):
-	"""[(label, text)]: the Awards tab's six single-game awards, for one week. The first in owner order
-	wins a tie for any of them, except high and low score, which name everyone on that score. The four
-	game awards need at least two games to pick from, and the blowout is never the closest game too."""
-	games = sorted(games, key=lambda g: (g["win"]["owner"], g["lose"]["owner"]))
-	sides = sorted((s for g in games for s in (g["win"], g["lose"])), key=lambda s: s["owner"])
-	if not sides:
+	"""[(label, text)]: the Awards tab's six single-game awards, for one week, none of them counting the
+	toilet bowl; a score's place ("the week's 3rd-best score") is among those games too. The first in owner
+	order wins a tie for any of them, except high and low score, which name everyone on that score. They
+	need at least two games to pick from (a play-in week has one, which would be every award at once), and
+	the blowout is never the closest game too."""
+	games = sorted((g for g in games if g["tier"] != TOILET), key=lambda g: (g["win"]["owner"], g["lose"]["owner"]))
+	if len(games) < 2:
 		return []
+	sides = sorted((s for g in games for s in (g["win"], g["lose"])), key=lambda s: s["owner"])
 	place = lambda s: 1 + sum(1 for o in sides if o["score"] > s["score"])
 	best = lambda s: "best score" if place(s) == 1 else f"{ordinal(place(s))}-best score"
 	first = lambda cands, key: min(cands, key=key) if cands else None
@@ -144,8 +147,8 @@ def highlights(games):
 	for label, value in (("High score", max(s["score"] for s in sides)), ("Low score", min(s["score"] for s in sides))):
 		on = [s for s in sides if s["score"] == value]
 		out.append((label, f"{names(on)}, {pts(value)}" + ("\\*" if any(s["adj"] for s in on) else "")))
-	decided = [g for g in games if g["tier"] != TOILET and not g["tie"]]
-	if len(decided) < 2:    # one game (a play-in week) would be every award at once
+	decided = [g for g in games if not g["tie"]]
+	if len(decided) < 2:
 		return out
 	closest = first([g for g in decided if margin(g) != 0], margin)
 	blowout = first([g for g in decided if g["win"]["score"] > 0 and g["lose"]["score"] > 0 and margin(g) > 0
@@ -242,8 +245,10 @@ def recap(season, week, data):
 		if title:
 			lines.append(f"__{title}__")
 		lines += results
-	lines.append("")
-	lines += [f"**{label}:** {text}" for label, text in highlights(games)]
+	best = highlights(games)
+	if best:
+		lines.append("")
+		lines += [f"**{label}:** {text}" for label, text in best]
 	if any(s["adj"] for g in games for s in (g["win"], g["lose"])):
 		lines.append("\\* includes a league score adjustment")
 	nxt = next_round(rounds, week, owners) if rounds else None

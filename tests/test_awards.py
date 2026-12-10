@@ -64,18 +64,21 @@ class BestLineup(unittest.TestCase):
 
 
 class Games(unittest.TestCase):
-	def test_high_and_low_count_the_toilet_bowl_the_rest_leave_it_out(self):
+	def test_the_toilet_bowl_counts_for_none_of_them(self):
 		rows = [
 			game(1, "a", 120, 100, "W"), game(1, "b", 100, 120, "L"),
 			game(15, "c", 180, 10, "W", TOILET), game(15, "d", 10, 180, "L", TOILET),
 		]
 		got = game_awards(rows)
-		self.assertEqual((got["high_score"]["owner"], got["high_score"]["score"]), ("c", 180))
-		self.assertEqual((got["low_score"]["owner"], got["low_score"]["score"]), ("d", 10))
-		self.assertEqual(got["high_score"]["playoff_tier"], TOILET)
-		for k in ("blowout", "closest", "heartbreaker", "ugly_win"):
+		self.assertEqual((got["high_score"]["owner"], got["high_score"]["score"]), ("a", 120))
+		self.assertEqual((got["low_score"]["owner"], got["low_score"]["score"]), ("b", 100))
+		for k in ("high_score", "low_score", "blowout", "closest", "heartbreaker", "ugly_win"):
 			self.assertNotIn(got[k]["owner"], ("c", "d"), k)
 		self.assertEqual(got["blowout"]["owner"], "a")
+
+	def test_a_season_of_only_toilet_games_has_no_game_awards(self):
+		rows = [game(15, "c", 180, 10, "W", TOILET), game(15, "d", 10, 180, "L", TOILET)]
+		self.assertEqual(set(game_awards(rows).values()), {None})
 
 	def test_playoff_games_count(self):
 		rows = [game(1, "a", 100, 90, "W"), game(14, "b", 150, 50, "W", PO)]

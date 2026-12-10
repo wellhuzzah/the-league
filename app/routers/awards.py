@@ -1,10 +1,10 @@
 """Season awards, the Season page's Awards tab: the best and worst of a season's games, luck, players
 and lineups, by the rules the rest of the site uses.
 
-    games    Single games. High and low score count every game, toilet bowl included, as the Season
-             page's stamps do. The rest leave the toilet bowl out, as the Records page's lists do
-             (lineups there often go unset). A blowout needs both teams to have scored; the closest
-             game needs unequal scores (an equal score is a tie, whatever ESPN's tiebreak said).
+    games    Single games, toilet bowl left out, as the Records page's lists do (lineups there often
+             go unset), so high and low score can differ from the Season page's stamps, which count
+             every game (both the owner's call). A blowout needs both teams to have scored; the
+             closest game needs unequal scores (an equal score is a tie, whatever ESPN's tiebreak said).
              Heartbreaker: the highest score in a loss. Ugly win: the lowest score in a win over a
              team that scored.
     luck     The Bullshit Index (LUCK_WEEKS in seasons.py): the luckiest team, and the most bullshit
@@ -123,13 +123,13 @@ def _pick(rows, key):
 
 
 def game_awards(rows):
-    """The six single-game awards from GAMES rows ((week, owner) order)."""
+    """The six single-game awards from GAMES rows ((week, owner) order). Toilet bowl games count for none."""
     counted = [r for r in rows if r["playoff_tier"] != TOILET_TIER]
     wins = [r for r in counted if r["result"] == "W"]
     losses = [r for r in counted if r["result"] == "L"]
     picked = {
-        "high_score":   _pick(rows, lambda r: -r["score"]),
-        "low_score":    _pick(rows, lambda r: r["score"]),
+        "high_score":   _pick(counted, lambda r: -r["score"]),
+        "low_score":    _pick(counted, lambda r: r["score"]),
         "blowout":      _pick([r for r in wins if r["score"] > 0 and r["opp_score"] > 0],
                               lambda r: r["opp_score"] - r["score"]),
         "closest":      _pick([r for r in wins if r["score"] != r["opp_score"]], lambda r: r["score"] - r["opp_score"]),
