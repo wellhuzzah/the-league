@@ -50,6 +50,9 @@ CASES = [
 	("/seasons/{year}/bracket", "/seasons/2026/bracket"),
 	("/seasons/{year}/bracket", "/seasons/2025/bracket"),
 	("/seasons/{year}/bracket", "/seasons/2012/bracket"),
+	("/seasons/{year}/awards", "/seasons/2025/awards"),
+	("/seasons/{year}/awards", "/seasons/2026/awards"),
+	("/seasons/{year}/awards", "/seasons/2012/awards"),
 	("/records/summary", "/records/summary"),
 	("/records/luck", "/records/luck"),
 	("/draft/", "/draft/"),
@@ -98,6 +101,9 @@ SHAPES = {
 	'/seasons/2026/bracket': ("dict", ['first_week', 'from_week', 'mode', 'playoff_teams', 'rounds', 'season', 'through_week']),
 	'/seasons/2025/bracket': ("dict", ['first_week', 'from_week', 'mode', 'playoff_teams', 'rounds', 'season', 'through_week']),
 	'/seasons/2012/bracket': ("dict", ['first_week', 'from_week', 'mode', 'playoff_teams', 'rounds', 'season', 'through_week']),
+	'/seasons/2025/awards': ("dict", ['awards', 'has_box_scores', 'in_progress', 'season', 'through_week']),
+	'/seasons/2026/awards': ("dict", ['awards', 'has_box_scores', 'in_progress', 'season', 'through_week']),
+	'/seasons/2012/awards': ("dict", ['awards', 'has_box_scores', 'in_progress', 'season', 'through_week']),
 	'/records/summary': ("dict", ['best_week', 'blowouts', 'closest', 'draft_tendencies', 'highest_losing', 'highest_season', 'loss_streaks', 'lowest_season', 'lowest_winning', 'standings', 'win_streaks', 'worst_week']),
 	'/records/luck': ("list", ['actual_wins', 'bps', 'expected_wins', 'luck', 'owner', 'seasons'], 1),
 	'/draft/': ("list", ['keeper_picks', 'rounds', 'season', 'total_picks'], 1),
@@ -329,6 +335,38 @@ class ApiSmoke(unittest.TestCase):
 		career = get("/records/luck")
 		self.assertLessEqual(abs(sum(r["luck"] for r in career)), 0.005 * len(career) + 1e-9)
 		self.assertEqual(sum(r["seasons"] for r in career), team_seasons)
+
+	def test_awards_agree_with_the_season_page(self):
+		# The Awards tab sits under the Season page's stamps: high and low score, MVP and the most
+		# bullshit team must be the stamps' picks (SeasonPage.jsx: the first of equals in list order).
+		# A team's points started over the regular season are its scores less league adjustments.
+		get = lambda url: json.load(urllib.request.urlopen(self.base + url, timeout=60))
+		player_awards = ("mvp", "waiver_mvp", "draft_steal", "draft_bust", "benchwarmer", "sharpest", "coulda_won")
+		for s in get("/seasons/"):
+			year = s["season"]
+			page, got = get(f"/seasons/{year}"), get(f"/seasons/{year}/awards")
+			a = got["awards"]
+			with self.subTest(season=year):
+				self.assertEqual(got["in_progress"], s["in_progress"])
+				weekly = page["weekly_scores"]
+				for key, pick in (("high_score", max), ("low_score", min)):
+					first = next(r for r in weekly if r["score"] == pick(r["score"] for r in weekly))
+					self.assertEqual((a[key]["week"], a[key]["owner"], a[key]["score"]),
+									 (first["week"], first["owner"], first["score"]), key)
+				luck = page["luck"]
+				self.assertEqual(a["luckiest"]["owner"], luck[0]["owner"])
+				self.assertEqual(a["most_bullshit"]["owner"], min(luck, key=lambda r: r["luck"])["owner"])
+				mvp = page["top_scorer"]
+				self.assertEqual(mvp and (mvp["espn_player_id"], mvp["total_points"]),
+								 a["mvp"] and (a["mvp"]["espn_player_id"], a["mvp"]["total_points"]))
+				if not got["has_box_scores"]:
+					self.assertEqual([a[k] for k in player_awards], [None] * len(player_awards))
+					continue
+				bench = a["benchwarmer"]
+				started = sum(r["score"] - r["adjustment"] for r in weekly
+							  if r["team_id"] == bench["team_id"] and not r["is_playoffs"])
+				self.assertAlmostEqual(bench["started"], started, places=2)
+				self.assertGreaterEqual(bench["best"], bench["started"])
 
 
 if __name__ == "__main__":

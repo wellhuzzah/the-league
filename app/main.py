@@ -4,6 +4,7 @@ from contextlib import asynccontextmanager
 from fastapi import FastAPI
 from app.database import close_pool, open_pool
 from app.routers import seasons, records, draft, matchups, teams, boxscores, players
+from app.routers import awards
 from app.routers import tower
 from app.routers import transactions
 
@@ -29,6 +30,7 @@ app = FastAPI(
 # server's proxy in development), so no cross-origin request ever reaches the API.
 
 app.include_router(seasons.router)
+app.include_router(awards.router)
 app.include_router(records.router)
 app.include_router(draft.router)
 app.include_router(matchups.router)
