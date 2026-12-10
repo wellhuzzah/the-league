@@ -12,8 +12,12 @@ and lineups, by the rules the rest of the site uses.
     players  2018 on (box scores), regular-season points. MVP: the Season page's top scorer.
              Waiver-wire MVP: the most points scored in its team's starting lineup by a waiver or
              free-agent pickup, over the pickup's stint as the Records page's best pickups define it.
-             Draft steal and bust: picks other than keepers, kickers and D/STs, by the points the
-             player scored on any league roster; the steal from round 6 on, the bust from round 1.
+             Draft steal and bust: picks other than kickers and D/STs, by the points the player
+             scored on any league roster. Steal: the most points from round 6 on, keepers included.
+             Bust: the drafted pick (not a keeper), from any round, furthest below what its round's
+             picks score in Rockwood (per regular-season week, every season with box scores; an
+             earlier round never expects less than a later one). Early picks expect the most, so
+             their flops weigh the most: draft capital.
     lineups  2018 on, regular season. Each week's best possible lineup is the top QB, 2 RB, 2 WR, TE,
              D/ST and K on the roster plus the best remaining RB, WR or TE at flex (IR left out).
              Benchwarmer: the most points left on the bench (best possible minus started). Sharpest:
@@ -90,7 +94,7 @@ WAIVER_MVP = """
     LIMIT 1
 """
 
-# Every non-keeper pick but K and D/ST, with the player's regular-season points on any league roster
+# Every pick but K and D/ST, with the player's regular-season points on any league roster
 DRAFT = """
     WITH pts AS (
         SELECT b.espn_player_id, sum(b.points_scored) AS points
@@ -100,12 +104,33 @@ DRAFT = """
         GROUP BY b.espn_player_id
     )
     SELECT d.overall_pick, d.round_num, d.pick_in_round, d.team_id, t.owner, d.espn_player_id,
-           d.player_name, d.position, COALESCE(p.points, 0) AS points
+           d.player_name, d.position, d.is_keeper, COALESCE(p.points, 0) AS points
     FROM draft_picks d
     JOIN teams t ON t.team_id = d.team_id
     LEFT JOIN pts p ON p.espn_player_id = d.espn_player_id
-    WHERE d.season = $1 AND NOT d.is_keeper AND d.position NOT IN ('K', 'D/ST')
+    WHERE d.season = $1 AND d.position NOT IN ('K', 'D/ST')
     ORDER BY d.overall_pick
+"""
+
+# Draft capital: the points each round's picks (but K and D/ST; keepers in) scored on any league roster,
+# and their regular-season weeks, over every season with box scores
+ROUND_RATES = """
+    WITH weeks AS (
+        SELECT season, count(DISTINCT week) AS weeks FROM matchups WHERE NOT is_playoffs GROUP BY season
+    ), pts AS (
+        SELECT b.season, b.espn_player_id, sum(b.points_scored) AS points
+        FROM box_scores b
+        JOIN matchups m ON m.id = b.matchup_id
+        WHERE NOT m.is_playoffs
+        GROUP BY b.season, b.espn_player_id
+    )
+    SELECT d.round_num, sum(COALESCE(p.points, 0)) AS points, sum(w.weeks) AS weeks
+    FROM draft_picks d
+    JOIN weeks w ON w.season = d.season
+    LEFT JOIN pts p ON p.season = d.season AND p.espn_player_id = d.espn_player_id
+    WHERE d.season IN (SELECT DISTINCT season FROM box_scores) AND d.position NOT IN ('K', 'D/ST')
+    GROUP BY d.round_num
+    ORDER BY d.round_num
 """
 
 
@@ -206,13 +231,34 @@ def lineup_awards(box, games):
     }
 
 
-def draft_awards(picks):
-    """Draft steal (from round STEAL_FROM_ROUND on) and bust (round 1) from DRAFT rows (pick order)."""
+def round_rates(rows):
+    """{round: points per regular-season week} from ROUND_RATES rows, made non-increasing: where a later
+    round scored more than the one before, the two are pooled (weighted by weeks), so an earlier pick
+    never expects less than a later one."""
+    blocks = []                         # [rate, weeks, rounds], in round order
+    for r in rows:
+        weeks = float(r["weeks"] or 0)
+        if not weeks:
+            continue
+        blocks.append([float(r["points"]) / weeks, weeks, [r["round_num"]]])
+        while len(blocks) > 1 and blocks[-2][0] < blocks[-1][0]:
+            rate2, weeks2, rounds2 = blocks.pop()
+            rate1, weeks1, rounds1 = blocks.pop()
+            blocks.append([(rate1 * weeks1 + rate2 * weeks2) / (weeks1 + weeks2), weeks1 + weeks2, rounds1 + rounds2])
+    return {k: rate for rate, _, rounds in blocks for k in rounds}
+
+
+def draft_awards(picks, rates, weeks):
+    """Draft steal and bust from DRAFT rows (pick order). Steal: the most points from round
+    STEAL_FROM_ROUND on, keepers included. Bust: the drafted pick (not a keeper) whose points fall
+    furthest below its round's expectation, rates[round] (round_rates()) times the season's regular-season
+    weeks so far."""
     def entry(r):
         return None if r is None else {**dict(r), "points": float(r["points"])}
+    shortfall = lambda r: rates.get(r["round_num"], 0.0) * weeks - float(r["points"])
     return {
         "draft_steal": entry(_pick([r for r in picks if r["round_num"] >= STEAL_FROM_ROUND], lambda r: -r["points"])),
-        "draft_bust":  entry(_pick([r for r in picks if r["round_num"] == 1], lambda r: r["points"])),
+        "draft_bust":  entry(_pick([r for r in picks if not r["is_keeper"]], lambda r: -shortfall(r))),
     }
 
 
@@ -228,13 +274,14 @@ async def get_awards(year: int):
     """The Season page's Awards tab (rules: this module's docstring). in_progress: the season has no
     records rows yet, so the awards are so far, through_week. Player and lineup awards are null
     before 2018 (has_box_scores false). 404 when the season has no games."""
-    games, luck, mvp, box, waiver, picks, finished = await concurrently(
+    games, luck, mvp, box, waiver, picks, rates, finished = await concurrently(
         lambda db: db.fetch(GAMES, year),
         lambda db: season_luck(db, year),
         lambda db: top_scorer(db, year),
         lambda db: db.fetch(LINEUPS, year),
         lambda db: db.fetchrow(WAIVER_MVP, year),
         lambda db: db.fetch(DRAFT, year),
+        lambda db: db.fetch(ROUND_RATES),
         lambda db: db.fetchval("SELECT EXISTS (SELECT 1 FROM records WHERE season = $1)", year),
     )
     if not games:
@@ -246,7 +293,7 @@ async def get_awards(year: int):
               "benchwarmer": None, "sharpest": None, "coulda_won": None}
     if box:
         awards.update(lineup_awards(box, games))
-        awards.update(draft_awards(picks))
+        awards.update(draft_awards(picks, round_rates(rates), len({g["week"] for g in games if not g["is_playoffs"]})))
         awards["waiver_mvp"] = waiver_entry(waiver)
         await season_teams([a for a in (awards["waiver_mvp"], awards["draft_steal"], awards["draft_bust"]) if a],
                            season=year)   # sets nfl_team, nfl_team_name in place

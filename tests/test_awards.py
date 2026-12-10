@@ -21,7 +21,7 @@ _set_here = "API_DATABASE_URL" not in os.environ
 os.environ.setdefault("API_DATABASE_URL", dotenv_values(os.path.join(ROOT, ".env")).get("API_DATABASE_URL") or "unset")
 
 from app.routers.awards import (  # noqa: E402
-	TOILET_TIER, best_lineup, draft_awards, game_awards, lineup_awards, luck_awards,
+	TOILET_TIER, best_lineup, draft_awards, game_awards, lineup_awards, luck_awards, round_rates,
 )
 
 if _set_here:
@@ -169,17 +169,62 @@ class Lineups(unittest.TestCase):
 
 
 class Draft(unittest.TestCase):
-	def pick(self, overall, rnd, owner, points):
-		return {"overall_pick": overall, "round_num": rnd, "pick_in_round": 1, "team_id": 1, "owner": owner,
-				"espn_player_id": overall, "player_name": f"p{overall}", "position": "RB", "points": points}
+	RATES = {1: 13.0, 2: 10.0, 3: 9.0, 5: 8.0, 6: 7.0, 7: 6.0, 10: 4.0}    # points per week a round's picks score
 
-	def test_steal_from_round_6_and_bust_from_round_1(self):
-		picks = [self.pick(1, 1, "a", 50), self.pick(2, 1, "b", 20), self.pick(60, 5, "c", 400),
-				 self.pick(70, 6, "d", 300), self.pick(80, 7, "e", 300)]
-		got = draft_awards(picks)
-		self.assertEqual((got["draft_steal"]["owner"], got["draft_steal"]["points"]), ("d", 300))   # earlier pick
-		self.assertEqual(got["draft_bust"]["owner"], "b")
-		self.assertEqual(draft_awards([]), {"draft_steal": None, "draft_bust": None})
+	def pick(self, overall, rnd, owner, points, keeper=False):
+		return {"overall_pick": overall, "round_num": rnd, "pick_in_round": 1, "team_id": 1, "owner": owner,
+				"espn_player_id": overall, "player_name": f"p{overall}", "position": "RB", "points": points,
+				"is_keeper": keeper}
+
+	def test_steal_from_round_6_on_keepers_included(self):
+		picks = [self.pick(60, 5, "c", 400), self.pick(70, 6, "d", 300), self.pick(80, 7, "e", 300),
+				 self.pick(90, 7, "k", 350, keeper=True)]
+		got = draft_awards(picks, self.RATES, 13)
+		self.assertEqual((got["draft_steal"]["owner"], got["draft_steal"]["points"], got["draft_steal"]["is_keeper"]),
+						 ("k", 350, True))
+		got = draft_awards(picks[:3], self.RATES, 13)
+		self.assertEqual(got["draft_steal"]["owner"], "d")      # equal points: the earlier pick
+
+	def test_bust_is_the_furthest_below_its_round_from_any_round(self):
+		# expected over 13 weeks: round 1 169, round 2 130, round 10 52
+		picks = [self.pick(1, 1, "a", 120), self.pick(20, 2, "b", 30), self.pick(140, 10, "c", 0)]
+		self.assertEqual(draft_awards(picks, self.RATES, 13)["draft_bust"]["owner"], "b")     # 100 short; a 49, c 52
+		picks[0]["points"] = 60                                                                # now 109 short
+		self.assertEqual(draft_awards(picks, self.RATES, 13)["draft_bust"]["owner"], "a")
+
+	def test_early_capital_weighs_more_than_a_late_zero(self):
+		picks = [self.pick(5, 1, "a", 110), self.pick(140, 10, "c", 0)]    # 59 short vs 52 short
+		self.assertEqual(draft_awards(picks, self.RATES, 13)["draft_bust"]["owner"], "a")
+
+	def test_expectation_scales_with_the_weeks_played(self):
+		picks = [self.pick(1, 1, "a", 52), self.pick(140, 10, "c", 0)]
+		self.assertEqual(draft_awards(picks, self.RATES, 4)["draft_bust"]["owner"], "c")      # a on pace: 0 short
+		self.assertEqual(draft_awards(picks, self.RATES, 13)["draft_bust"]["owner"], "a")
+
+	def test_keepers_are_never_the_bust(self):
+		picks = [self.pick(1, 1, "k", 0, keeper=True), self.pick(20, 2, "b", 100)]
+		self.assertEqual(draft_awards(picks, self.RATES, 13)["draft_bust"]["owner"], "b")
+
+	def test_no_picks(self):
+		self.assertEqual(draft_awards([], self.RATES, 13), {"draft_steal": None, "draft_bust": None})
+
+
+class RoundRates(unittest.TestCase):
+	def rows(self, *points_weeks):
+		return [{"round_num": i, "points": p, "weeks": w} for i, (p, w) in enumerate(points_weeks, 1)]
+
+	def test_rates_per_week(self):
+		self.assertEqual(round_rates(self.rows((1300, 100), (900, 100))), {1: 13.0, 2: 9.0})
+
+	def test_a_later_round_never_expects_more(self):
+		# round 3 scored more per week than round 2: pooled, weighted by weeks
+		got = round_rates(self.rows((1300, 100), (900, 100), (1000, 100), (500, 100)))
+		self.assertEqual(got, {1: 13.0, 2: 9.5, 3: 9.5, 4: 5.0})
+		got = round_rates(self.rows((900, 100), (800, 100), (2400, 200)))     # 9, 8, 12 a week: pools back to round 1
+		self.assertEqual(got, {1: 10.25, 2: 10.25, 3: 10.25})
+
+	def test_a_round_without_weeks_is_left_out(self):
+		self.assertEqual(round_rates(self.rows((1300, 100), (0, 0))), {1: 13.0})
 
 
 if __name__ == "__main__":
