@@ -15,12 +15,17 @@ sys.path.insert(0, ROOT)
 
 from dotenv import dotenv_values  # noqa: E402
 
-API_URL = dotenv_values(os.path.join(ROOT, ".env")).get("API_DATABASE_URL")
-os.environ.setdefault("API_DATABASE_URL", API_URL or "unset")   # app.database refuses to import without it
+# app.database refuses to import without a database URL, though nothing here connects. Set one only
+# for the import, so a placeholder never reaches test_api_smoke run in the same process.
+_set_here = "API_DATABASE_URL" not in os.environ
+os.environ.setdefault("API_DATABASE_URL", dotenv_values(os.path.join(ROOT, ".env")).get("API_DATABASE_URL") or "unset")
 
 from app.routers.awards import (  # noqa: E402
 	TOILET_TIER, best_lineup, draft_awards, game_awards, lineup_awards, luck_awards,
 )
+
+if _set_here:
+	del os.environ["API_DATABASE_URL"]
 
 REG, TOILET, PO = None, TOILET_TIER, "WINNERS_BRACKET"
 

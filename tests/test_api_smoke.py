@@ -12,8 +12,10 @@ is GET /tower/daily storing today's round in tower_daily when no request has yet
 
 	venv\Scripts\python.exe -B -m unittest tests.test_api_smoke -v
 
-Skipped when .env has no API_DATABASE_URL. When an endpoint's response shape changes on purpose,
-update its SHAPES entry in the same change.
+An API_DATABASE_URL in the environment wins over .env's, for the server and this test alike (as
+load_dotenv leaves a set variable alone): scripts/restore_drill.py points it at a restored copy.
+Skipped when neither has one. When an endpoint's response shape changes on purpose, update its
+SHAPES entry in the same change.
 """
 
 import asyncio
@@ -35,7 +37,7 @@ sys.path.insert(0, ROOT)
 
 from dotenv import dotenv_values  # noqa: E402
 
-API_URL = dotenv_values(os.path.join(ROOT, ".env")).get("API_DATABASE_URL")
+API_URL = os.environ.get("API_DATABASE_URL") or dotenv_values(os.path.join(ROOT, ".env")).get("API_DATABASE_URL")
 
 # (route template, URL to call). Years: 2025 is the last complete season, 2026 is in progress,
 # 2012 predates box scores (2018+). Team 1 and 2, week 5, Josh Allen and WR have data everywhere;
@@ -183,7 +185,7 @@ def needs_player_ids(url):
 	return not url.startswith("/tower/") and not (url.startswith("/players/") and not url.startswith("/players/search"))
 
 
-@unittest.skipUnless(API_URL, "API_DATABASE_URL not set in .env")
+@unittest.skipUnless(API_URL, "API_DATABASE_URL not set in the environment or .env")
 class ApiSmoke(unittest.TestCase):
 	@classmethod
 	def setUpClass(cls):
