@@ -13,8 +13,8 @@ winners bracket comes first, under its round name (Play-in, Quarterfinals, Semif
 app/playoffs.py as on the site's Playoffs tab) and with seeds, then the consolation games, then the toilet
 bowl, and the final's winner is named champion. Then six highlights by the Awards tab's rules, none of which
 counts the toilet bowl: high and low score, then closest game, biggest blowout, heartbreaker (the highest
-losing score) and ugly win (the lowest winning score), which leave out ties too; a blowout needs both teams
-to have scored and an ugly win a loser who scored. A week with one game besides the toilet bowl (the
+losing score) and fugly (the lowest winning score), which leave out ties too; a blowout needs both teams
+to have scored, and a fugly needs a loser who scored. A week with one game besides the toilet bowl (the
 play-in) has no highlights. From the last regular-season week on, next week's playoff games once they are
 set. Last, a link to the season's page. A score that includes a league score adjustment has an asterisk,
 as on the site.
@@ -165,8 +165,8 @@ def highlights(games):
 		out.append(("Heartbreaker", f"{esc(heart['lose']['owner'])} lost with {score(heart['lose'])}, "
 		                            f"the week's {best(heart['lose'])}"))
 	if ugly:
-		out.append(("Ugly win", f"{esc(ugly['win']['owner'])} won with {score(ugly['win'])}, "
-		                        f"the week's {best(ugly['win'])}"))
+		out.append(("Fugly", f"{esc(ugly['win']['owner'])} won with {score(ugly['win'])}, "
+		                     f"the week's {best(ugly['win'])}"))
 	return out
 
 

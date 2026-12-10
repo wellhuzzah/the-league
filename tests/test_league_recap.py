@@ -100,7 +100,7 @@ class Text(unittest.TestCase):
 			"**Closest game:** cat beat dan by 0.5",
 			"**Biggest blowout:** eve beat fay by 90.0",
 			"**Heartbreaker:** bob lost with 100.0, the week's 3rd-best score",
-			"**Ugly win:** cat won with 90.0, the week's 4th-best score",
+			"**Fugly:** cat won with 90.0, the week's 4th-best score",
 			"<https://theleague.letsfriggen.party/seasons/2026>",
 		]))
 
@@ -140,15 +140,15 @@ class Highlights(unittest.TestCase):
 		self.assertEqual(got, {"High score": "ann, 100.0", "Low score": "bob, 90.0",
 		                       "Closest game": "cat beat dan by 1.0", "Biggest blowout": "ann beat bob by 10.0",
 		                       "Heartbreaker": "dan lost with 94.0, the week's 3rd-best score",
-		                       "Ugly win": "cat won with 95.0, the week's 2nd-best score"})
+		                       "Fugly": "cat won with 95.0, the week's 2nd-best score"})
 
 	def test_a_play_in_week_has_no_highlights(self):
 		got = self.labels([row(1, 2, 110.8, 75.9, "WINNERS_BRACKET"), row(3, 4, 100.3, 39.2, "LOSERS_CONSOLATION_LADDER")])
 		self.assertEqual(got, {})
 
-	def test_blowout_needs_both_scores_and_ugly_win_a_loser_who_scored(self):
+	def test_blowout_needs_both_scores_and_fugly_a_loser_who_scored(self):
 		got = self.labels([row(1, 2, 100, 0), row(3, 4, 90, 80), row(5, 6, 85, 50)])
-		self.assertEqual((got["Closest game"], got["Biggest blowout"], got["Ugly win"]),
+		self.assertEqual((got["Closest game"], got["Biggest blowout"], got["Fugly"]),
 		                 ("cat beat dan by 10.0", "eve beat fay by 35.0", "eve won with 85.0, the week's 3rd-best score"))
 
 	def test_a_shared_high_score_names_everyone(self):
