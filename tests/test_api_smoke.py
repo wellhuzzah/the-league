@@ -391,6 +391,28 @@ class ApiSmoke(unittest.TestCase):
 				self.assertAlmostEqual(bench["started"], started, places=2)
 				self.assertGreaterEqual(bench["best"], bench["started"])
 
+	def test_one_steal_and_bust_on_the_draft_page_and_the_awards_tab(self):
+		# One rule (app/draft_value.py): each season's Draft page steal and bust are the Awards tab's, with the
+		# same points, and the all-time lists start with the best steal and the worst bust of them.
+		get = lambda url: json.load(urllib.request.urlopen(self.base + url, timeout=60))
+		steals, busts = [], []
+		for s in get("/seasons/"):
+			got = get(f"/seasons/{s['season']}/awards")
+			if not got["has_box_scores"]:
+				continue
+			value = get(f"/draft/{s['season']}")["value"]
+			with self.subTest(season=s["season"]):
+				for key, pick in (("draft_steal", value["steal"]), ("draft_bust", value["bust"])):
+					a = got["awards"][key]
+					self.assertEqual((a["overall_pick"], a["value"], a["pos_rank"], a["points"]),
+									 (pick["overall_pick"], pick["value"], pick["pos_rank"], pick["season_points"]), key)
+				self.assertFalse(value["bust"]["is_keeper"])
+			steals.append(value["steal"]["value"])
+			busts.append(value["bust"]["value"])
+		self.assertGreaterEqual(len(steals), 9)
+		history = get("/draft/value/history")
+		self.assertEqual((history["steals"][0]["value"], history["busts"][0]["value"]), (max(steals), min(busts)))
+
 
 if __name__ == "__main__":
 	unittest.main()

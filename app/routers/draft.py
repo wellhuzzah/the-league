@@ -1,6 +1,6 @@
-from collections import defaultdict
 from fastapi import APIRouter, HTTPException
 from app.database import get_pool
+from app.draft_value import bust, pick_values, steal
 from app.nfl import draft_teams
 from app.params import Limit
 
@@ -9,22 +9,12 @@ router = APIRouter(
     tags=["draft"]
 )
 
-# Every pick with its drafted player's regular-season starter points that season.
-# By id, not name: names collide (2010 has two drafted Mike Williamses).
-# Value (steals/busts) only means something for seasons with box scores (2018 on): before that every
-# pick has 0 points, so those seasons get no ranking.
+# Every pick with its drafted player's regular-season starter points that season (the Awards tab's draft
+# steal and bust use it too). By id, not name: names collide (2010 has two drafted Mike Williamses).
+# Value (steals/busts, app/draft_value.py) only means something for seasons with box scores (2018 on):
+# before that every pick has 0 points, so those seasons get no ranking.
 SCORED_SEASONS = "SELECT DISTINCT season FROM box_scores"
 
-# Positions that can't be a steal. A last-round kicker who edges out the other kickers still jumps
-# ~150 rank spots, but the best kicker is worth ~0.6 ppg over a replacement (about one game every
-# seven seasons). Defenses are streamed: one team rarely keeps a D/ST all season, so a drafted one
-# outscoring its slot isn't a steal either. Both still count in scoring_rank, so other picks' value
-# is unchanged. The Draft page's season Steals table applies the same exclusion (rockwood-ui Draft.jsx).
-NOT_STEALS = {"K", "D/ST"}
-
-
-def can_steal(pick):
-    return pick["season_points"] > 0 and pick["position"] not in NOT_STEALS
 PICK_VALUE = """
     SELECT
         dp.season,
@@ -53,7 +43,9 @@ PICK_VALUE = """
 """
 
 
-def value_pick(row, with_season):
+def value_pick(row, with_season, values):
+    """A Steals & Busts row: the pick, his starter points and weeks started, and his value and finish at his
+    position (app/draft_value.py; None for kickers and D/STs)."""
     pick = {"season": row["season"]} if with_season else {}
     pick.update({
         "espn_player_id": row["espn_player_id"],
@@ -66,19 +58,14 @@ def value_pick(row, with_season):
         "owner":         row["owner"],
         "season_points": float(row["season_points"]),
         "weeks_active":  row["weeks_active"],
+        **values.get((row["season"], row["overall_pick"]), {"value": None, "pos_rank": None}),
     })
     return pick
 
 
-def rank_season(picks):
-    """Add scoring_rank (by season points; unscored picks rank last) and value_gap (pick minus
-    rank) to one season's picks, in place."""
-    scored = sorted([p for p in picks if p["season_points"] > 0],
-                    key=lambda p: p["season_points"], reverse=True)
-    rank_map = {p["overall_pick"]: i + 1 for i, p in enumerate(scored)}
-    for p in picks:
-        p["scoring_rank"] = rank_map.get(p["overall_pick"], len(picks) + 1)
-        p["value_gap"] = p["overall_pick"] - p["scoring_rank"]
+def by_value(picks):
+    """Highest value first, equal values in pick order; picks without a value (K, D/ST) last."""
+    return sorted(picks, key=lambda p: (p["value"] is None, -(p["value"] or 0), p.get("season", 0), p["overall_pick"]))
 
 
 @router.get("/")
@@ -161,28 +148,16 @@ async def draft_tendencies(db):
 
 @router.get("/value/history")
 async def get_value_history(limit: int = Limit(25)):
-    """All-time best steals and busts across every draft season with box scores (2018 on)."""
+    """All-time steals and busts across every draft season with box scores (2018 on), by value
+    (app/draft_value.py): the highest values, keepers in, and the lowest values of drafted picks."""
     async with (await get_pool()).acquire() as db:
         rows = await db.fetch(PICK_VALUE.format(where=f"WHERE dp.season IN ({SCORED_SEASONS})"))
+        values = await pick_values(db)
 
-    by_season = defaultdict(list)
-    for row in rows:
-        by_season[row["season"]].append(value_pick(row, with_season=True))
-
-    all_picks = []
-    for season_picks in by_season.values():
-        rank_season(season_picks)
-        all_picks.extend(season_picks)
-
-    steals = with_ties(sorted(
-        [p for p in all_picks if can_steal(p)],
-        key=lambda p: p["value_gap"], reverse=True
-    ), limit, "value_gap")
-
-    busts = with_ties(sorted(
-        [p for p in all_picks if p["round_num"] <= 2],
-        key=lambda p: p["season_points"]
-    ), limit, "season_points")
+    rated = by_value([p for p in (value_pick(row, True, values) for row in rows) if p["value"] is not None])
+    steals = with_ties(rated, limit, "value")
+    busts = with_ties(sorted([p for p in rated if not p["is_keeper"]],
+                             key=lambda p: (p["value"], p["season"], p["overall_pick"])), limit, "value")
 
     # NFL team in Week 1 of the pick's season (app/nfl.py)
     await draft_teams(steals + busts)
@@ -200,13 +175,14 @@ def with_ties(ranked, limit, key):
 
 @router.get("/{year}")
 async def get_draft(year: int):
-    """Everything the Draft page shows for a season, from one query: the board by round, and the
-    value table (draft position against season scoring) with the steal and the bust. The page
+    """Everything the Draft page shows for a season: the board by round, and the value table (every
+    pick with his value, app/draft_value.py, highest first) with the steal and the bust. The page
     groups picks by team itself. A season without box scores (before 2018) has no value ranking:
     value.scoring is false and its picks, steal and bust are empty."""
     async with (await get_pool()).acquire() as db:
         rows = await db.fetch(PICK_VALUE.format(where="WHERE dp.season = $1"), year)
         has_scoring = await db.fetchval("SELECT EXISTS (SELECT 1 FROM box_scores WHERE season = $1)", year)
+        values = await pick_values(db) if rows and has_scoring else {}
     if not rows:
         raise HTTPException(status_code=404, detail="Draft not found")
 
@@ -223,14 +199,7 @@ async def get_draft(year: int):
             "team_id":       row["team_id"],
         })
 
-    picks, steal, bust = [], None, None
-    if has_scoring:
-        picks = [value_pick(row, with_season=False) for row in rows]
-        rank_season(picks)
-        candidates = [p for p in picks if can_steal(p)]
-        steal = max(candidates, key=lambda p: p["value_gap"]) if candidates else None
-        early = [p for p in picks if p["round_num"] <= 2]
-        bust  = min(early, key=lambda p: p["season_points"]) if early else None
+    picks = [value_pick(row, False, values) for row in rows] if has_scoring else []
 
     # Every pick's NFL team in Week 1 of the season, the team he was drafted from (app/nfl.py)
     await draft_teams([p for r in rounds.values() for p in r] + picks, season=year)
@@ -241,8 +210,8 @@ async def get_draft(year: int):
         "value": {
             "season":  year,
             "scoring": has_scoring,
-            "picks":   sorted(picks, key=lambda p: p["value_gap"], reverse=True),
-            "steal":   steal,
-            "bust":    bust,
+            "picks":   by_value(picks),
+            "steal":   steal(picks),
+            "bust":    bust(picks),
         },
     }

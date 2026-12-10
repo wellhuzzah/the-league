@@ -21,7 +21,7 @@ _set_here = "API_DATABASE_URL" not in os.environ
 os.environ.setdefault("API_DATABASE_URL", dotenv_values(os.path.join(ROOT, ".env")).get("API_DATABASE_URL") or "unset")
 
 from app.routers.awards import (  # noqa: E402
-	TOILET_TIER, best_lineup, draft_awards, game_awards, lineup_awards, luck_awards, position_rates, round_rates,
+	TOILET_TIER, best_lineup, draft_awards, game_awards, lineup_awards, luck_awards,
 )
 
 if _set_here:
@@ -168,116 +168,29 @@ class Lineups(unittest.TestCase):
 						 {"benchwarmer": None, "sharpest": None, "coulda_won": None})
 
 
-class Draft(unittest.TestCase):
-	RATES = {1: 13.0, 2: 10.0, 3: 9.0, 5: 8.0, 6: 7.0, 7: 6.0, 10: 4.0}    # points per week a round's picks score
-	POS = {"QB": {5: 20.0, 6: 19.0, 7: 18.0, 10: 15.0},                     # ... and a position's picks in a round
-		   "RB": {5: 8.0, 6: 7.0, 7: 6.0, 10: 4.0},
-		   "WR": {5: 8.0, 6: 7.0, 7: 6.0, 10: 4.0}}
+class DraftAwards(unittest.TestCase):
+	# The rule itself is app/draft_value.py's (tests/test_draft_value.py); these check the Awards tab uses it.
+	def row(self, overall, owner, points, keeper=False, position="RB"):
+		return {"season": 2024, "overall_pick": overall, "round_num": 1 + (overall - 1) // 14, "pick_in_round": 1,
+				"team_id": 1, "owner": owner, "espn_player_id": overall, "player_name": f"p{overall}",
+				"position": position, "is_keeper": keeper, "season_points": points, "weeks_active": 13}
 
-	def pick(self, overall, rnd, owner, points, keeper=False, position="RB"):
-		return {"overall_pick": overall, "round_num": rnd, "pick_in_round": 1, "team_id": 1, "owner": owner,
-				"espn_player_id": overall, "player_name": f"p{overall}", "position": position, "points": points,
-				"is_keeper": keeper}
-
-	def awards(self, picks, weeks=13):
-		return draft_awards(picks, self.RATES, self.POS, weeks)
-
-	def test_steal_from_round_6_on_keepers_included(self):
-		# expected over 13 weeks: an RB in round 5 104, round 6 91, round 7 78
-		picks = [self.pick(60, 5, "c", 400), self.pick(70, 6, "d", 300), self.pick(80, 7, "e", 280),
-				 self.pick(90, 7, "k", 350, keeper=True)]
-		got = self.awards(picks)
-		self.assertEqual((got["draft_steal"]["owner"], got["draft_steal"]["points"], got["draft_steal"]["is_keeper"]),
-						 ("k", 350, True))                       # 272 above; c's 296 is round 5
-		self.assertEqual(self.awards(picks[:3])["draft_steal"]["owner"], "d")      # 209 above; e 202
-
-	def test_the_steal_is_measured_against_its_position(self):
-		# round 7 over 13 weeks: a QB is expected to score 234, a WR 78
-		picks = [self.pick(80, 7, "q", 350, position="QB"), self.pick(81, 7, "w", 200, position="WR")]
-		self.assertEqual(self.awards(picks)["draft_steal"]["owner"], "w")          # 122 above; the QB 116
-		picks[0]["points"] = 360
-		self.assertEqual(self.awards(picks)["draft_steal"]["owner"], "q")          # now 126 above
-
-	def test_a_later_round_with_the_same_points_is_the_bigger_steal(self):
-		picks = [self.pick(70, 6, "d", 200), self.pick(130, 10, "e", 200)]
-		self.assertEqual(self.awards(picks)["draft_steal"]["owner"], "e")
-
-	def test_equal_steals_go_to_the_earlier_pick(self):
-		picks = [self.pick(80, 7, "d", 200), self.pick(81, 7, "e", 200)]
-		self.assertEqual(self.awards(picks)["draft_steal"]["owner"], "d")
-
-	def test_a_position_without_rates_is_measured_against_its_round(self):
-		picks = [self.pick(80, 7, "t", 160, position="TE"), self.pick(81, 7, "w", 150, position="WR")]
-		self.assertEqual(self.awards(picks)["draft_steal"]["owner"], "t")          # 82 above round 7; w 72
-
-	def test_bust_is_the_furthest_below_its_round_from_any_round(self):
-		# expected over 13 weeks: round 1 169, round 2 130, round 10 52
-		picks = [self.pick(1, 1, "a", 120), self.pick(20, 2, "b", 30), self.pick(140, 10, "c", 0)]
-		self.assertEqual(self.awards(picks)["draft_bust"]["owner"], "b")     # 100 short; a 49, c 52
-		picks[0]["points"] = 60                                              # now 109 short
-		self.assertEqual(self.awards(picks)["draft_bust"]["owner"], "a")
-
-	def test_the_bust_counts_every_position_alike(self):
-		# by position a round-7 QB with nothing would be 234 short; by round he is 78 short
-		picks = [self.pick(1, 1, "a", 60, position="WR"), self.pick(80, 7, "q", 0, position="QB")]
-		self.assertEqual(self.awards(picks)["draft_bust"]["owner"], "a")     # 109 short
-
-	def test_early_capital_weighs_more_than_a_late_zero(self):
-		picks = [self.pick(5, 1, "a", 110), self.pick(140, 10, "c", 0)]    # 59 short vs 52 short
-		self.assertEqual(self.awards(picks)["draft_bust"]["owner"], "a")
-
-	def test_expectation_scales_with_the_weeks_played(self):
-		picks = [self.pick(1, 1, "a", 52), self.pick(140, 10, "c", 0)]
-		self.assertEqual(self.awards(picks, weeks=4)["draft_bust"]["owner"], "c")      # a on pace: 0 short
-		self.assertEqual(self.awards(picks)["draft_bust"]["owner"], "a")
-		picks = [self.pick(70, 6, "d", 50), self.pick(130, 10, "e", 30)]
-		self.assertEqual(self.awards(picks, weeks=4)["draft_steal"]["owner"], "d")     # d 22 above, e 14
-		self.assertEqual(self.awards(picks)["draft_steal"]["owner"], "e")              # d 41 short, e 22 short
+	def test_the_steal_and_bust_by_value_with_points_started(self):
+		picks = [self.row(1, "a", 20.5), self.row(70, "k", 200.0, keeper=True), self.row(90, "c", 180.0),
+				 self.row(100, "x", 150.0, position="K")]
+		values = {(2024, 1): {"value": -120.0, "pos_rank": 40}, (2024, 70): {"value": 130.0, "pos_rank": 5},
+				  (2024, 90): {"value": 110.0, "pos_rank": 7}, (2023, 100): {"value": 500.0, "pos_rank": 1}}
+		got = draft_awards(picks, values)
+		self.assertEqual({k: (v["owner"], v["points"], v["value"], v["pos_rank"], v["is_keeper"]) for k, v in got.items()},
+						 {"draft_steal": ("k", 200.0, 130.0, 5, True), "draft_bust": ("a", 20.5, -120.0, 40, False)})
 
 	def test_keepers_are_never_the_bust(self):
-		picks = [self.pick(1, 1, "k", 0, keeper=True), self.pick(20, 2, "b", 100)]
-		self.assertEqual(self.awards(picks)["draft_bust"]["owner"], "b")
+		picks = [self.row(1, "k", 0.0, keeper=True), self.row(20, "b", 100.0)]
+		values = {(2024, 1): {"value": -150.0, "pos_rank": 60}, (2024, 20): {"value": -10.0, "pos_rank": 30}}
+		self.assertEqual(draft_awards(picks, values)["draft_bust"]["owner"], "b")
 
-	def test_no_picks(self):
-		self.assertEqual(self.awards([]), {"draft_steal": None, "draft_bust": None})
-
-
-class RoundRates(unittest.TestCase):
-	def rows(self, *points_weeks):
-		return [{"round_num": i, "points": p, "weeks": w} for i, (p, w) in enumerate(points_weeks, 1)]
-
-	def test_rates_per_week(self):
-		self.assertEqual(round_rates(self.rows((1300, 100), (900, 100))), {1: 13.0, 2: 9.0})
-
-	def test_a_later_round_never_expects_more(self):
-		# round 3 scored more per week than round 2: pooled, weighted by weeks
-		got = round_rates(self.rows((1300, 100), (900, 100), (1000, 100), (500, 100)))
-		self.assertEqual(got, {1: 13.0, 2: 9.5, 3: 9.5, 4: 5.0})
-		got = round_rates(self.rows((900, 100), (800, 100), (2400, 200)))     # 9, 8, 12 a week: pools back to round 1
-		self.assertEqual(got, {1: 10.25, 2: 10.25, 3: 10.25})
-
-	def test_a_round_without_weeks_is_left_out(self):
-		self.assertEqual(round_rates(self.rows((1300, 100), (0, 0))), {1: 13.0})
-
-	def test_every_position_counts_together(self):
-		rows = [{"position": "QB", "round_num": 1, "points": 2000, "weeks": 100},
-				{"position": "RB", "round_num": 1, "points": 600, "weeks": 100},
-				{"position": "QB", "round_num": 2, "points": 900, "weeks": 100}]
-		self.assertEqual(round_rates(rows), {1: 13.0, 2: 9.0})
-
-
-class PositionRates(unittest.TestCase):
-	def test_each_position_on_its_own(self):
-		rows = [{"position": "RB", "round_num": 2, "points": 1000, "weeks": 100},     # out of order
-				{"position": "QB", "round_num": 1, "points": 2000, "weeks": 100},
-				{"position": "RB", "round_num": 1, "points": 1300, "weeks": 100},
-				{"position": "QB", "round_num": 2, "points": 2200, "weeks": 100}]     # more than QB round 1
-		self.assertEqual(position_rates(rows), {"QB": {1: 21.0, 2: 21.0}, "RB": {1: 13.0, 2: 10.0}})
-
-	def test_a_round_without_weeks_is_left_out(self):
-		rows = [{"position": "TE", "round_num": 1, "points": 900, "weeks": 100},
-				{"position": "TE", "round_num": 2, "points": 0, "weeks": 0}]
-		self.assertEqual(position_rates(rows), {"TE": {1: 9.0}})
+	def test_no_values(self):
+		self.assertEqual(draft_awards([self.row(1, "a", 10.0)], {}), {"draft_steal": None, "draft_bust": None})
 
 
 if __name__ == "__main__":
