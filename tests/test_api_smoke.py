@@ -256,8 +256,14 @@ class ApiSmoke(unittest.TestCase):
 			("Smith Njigba", False, ["Jaxon Smith-Njigba"]),
 			("TJ Hockenson", False, ["T.J. Hockenson"]),
 			("amon ra", False, ["Amon-Ra St. Brown"]),
-			("McCaffery", True, ["Christian McCaffrey"]),  # Luke: bench only, never found
+			# Luke never started and wasn't drafted; he's found through his adds (2024, 2025), after
+			# Christian at the same score
+			("McCaffery", True, ["Christian McCaffrey", "Luke McCaffrey"]),
 			("Hokenson", True, ["T.J. Hockenson"]),
+			# only ever added or dropped: these used to find nothing, or spelling suggestions
+			("Seth McGowan", False, ["Seth McGowan"]),
+			("Bolden", False, ["Brandon Bolden"]),
+			("Calvin Austin", False, ["Calvin Austin III"]),
 			("Tyreke Hill", True, ["Tyreek Hill"]),
 			("Gronkowsky", True, ["Rob Gronkowski"]),
 			("Brady Tom", True, ["Tom Brady"]),
@@ -273,6 +279,26 @@ class ApiSmoke(unittest.TestCase):
 				self.assertEqual(names[:len(first)], first)
 				if fuzzy:
 					self.assertEqual(len(names), len(first), "fuzzy matches beyond the expected")
+
+	def test_player_search_adds_only(self):
+		# A player found only through executed adds and drops: no starts or picks, the adds counted,
+		# the seasons of the moves; listed after the players with starts or picks. Brandon Bolden
+		# (2021-2022) has 4 adds and 4 drops; his card opens with only transactions.
+		get = lambda url: json.load(urllib.request.urlopen(self.base + url, timeout=60))
+		body = get("/players/search?q=Brandon%20Bolden")
+		self.assertFalse(body["fuzzy"])
+		p = body["players"][0]
+		self.assertEqual((p["espn_player_id"], p["player_name"], p["position"], p["appearances"], p["drafted"],
+		                  p["added"], p["seasons"]), (15478, "Brandon Bolden", "RB", 0, 0, 4, [2021, 2022]))
+		card = get("/players/15478")
+		self.assertEqual((card["box"]["total_appearances"], card["draft"]["times_drafted"],
+		                  card["transactions"]["times_added"], card["transactions"]["times_dropped"]), (0, 0, 4, 4))
+		# every row has added; a starter's counts his matching adds
+		for row in get("/players/search?q=Josh%20Allen")["players"]:
+			self.assertIsInstance(row["added"], int)
+		mixed = get("/players/search?q=McCaffrey")["players"]
+		self.assertEqual([r["player_name"] for r in mixed][:2], ["Christian McCaffrey", "Luke McCaffrey"])
+		self.assertEqual((mixed[1]["appearances"], mixed[1]["drafted"], mixed[1]["added"]), (0, 0, 2))
 
 	def test_tower_questions(self):
 		# Every question carries its options and the two distractors the client removes, in order

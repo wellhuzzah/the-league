@@ -13,15 +13,36 @@ router = APIRouter(
 
 SEARCH_LIMIT = 20
 
-# The names a search can find, starters' (box scores) and drafted players', as CTE n. MATERIALIZED
-# keeps the filters on the ~1,300 distinct names: pushed into the union they run per box score
-# row (31k), 50 ms instead of 8.
+# The names a search can find, as CTE n: starters' (box scores), drafted players' and the names in
+# executed adds and drops, so a player who was only ever added or dropped (98 of them in Dec 2026,
+# e.g. Seth McGowan) has a card to find. MATERIALIZED keeps the filters on the ~1,400 distinct
+# names: pushed into the union they run per box score row (31k), 50 ms instead of 8.
 SEARCH_NAMES = """
     WITH n AS MATERIALIZED (
         SELECT player_name FROM box_scores WHERE is_starter
         UNION
         SELECT player_name FROM draft_picks
+        UNION
+        SELECT i.player_name FROM transaction_items i JOIN transactions t ON t.id = i.transaction_id
+        WHERE t.status = 'EXECUTED' AND i.player_name IS NOT NULL
     )
+"""
+
+# Executed adds and drops whose name matched, per player: added counts the adds, and for a player the
+# starts and picks didn't find (only ever added or dropped) they make the whole row: the most recent
+# matching name and position, the seasons of those moves, and first_move to order such players.
+MOVES = """
+    SELECT i.espn_player_id,
+           (array_agg(i.player_name ORDER BY t.season DESC, t.week DESC, t.id DESC))[1] AS player_name,
+           (array_agg(i.position ORDER BY t.season DESC, t.week DESC, t.id DESC)
+                FILTER (WHERE i.position <> ''))[1]                              AS position,
+           count(*) FILTER (WHERE i.item_type = 'ADD')                            AS added,
+           array_agg(DISTINCT t.season ORDER BY t.season)                         AS seasons,
+           min(t.season * 100 + t.week)                                           AS first_move
+    FROM transaction_items i
+    JOIN transactions t ON t.id = i.transaction_id
+    WHERE i.player_name = ANY($1::text[]) AND t.status = 'EXECUTED'
+    GROUP BY i.espn_player_id
 """
 
 # Fuzzy fallback (pg_trgm, scripts/pg_trgm.sql): word_similarity of the search to the best-matching
@@ -87,11 +108,13 @@ async def search_players(q: str = Query(...)):
     """Players whose name contains q (2+ characters; % and _ match literally; case, punctuation
     and spaces ignored, so "Smith Njigba" finds "Jaxon Smith-Njigba"), one row per ESPN player id,
     at most 20. Order: by each player's best starting game (points, then date), then players who
-    were only drafted, in draft order. appearances = starts whose name matched, drafted = picks
-    whose name matched; position comes from the first of those; seasons = every season of those
-    starts and picks, ascending (tells same-name players apart). The name shown is the most recent
-    of the player's names that matched (so a search for "Washington" shows "Washington D/ST", not
-    the team's later "Commanders D/ST").
+    were only drafted, in draft order, then players only found in executed adds and drops, by their
+    first move. appearances = starts whose name matched, drafted = picks whose name matched, added =
+    executed adds whose name matched; position comes from the first start or pick (for an adds-only
+    player, the latest move); seasons = every season of those starts and picks, ascending (tells
+    same-name players apart), or of the moves for an adds-only player. The name shown is the most
+    recent of the player's names that matched (so a search for "Washington" shows "Washington
+    D/ST", not the team's later "Commanders D/ST").
 
     When no name contains q, the players with the closest-spelled names instead (at most 8, closest
     first, then the order above), and fuzzy is true: the site offers them as spelling suggestions."""
@@ -159,7 +182,16 @@ async def search_players(q: str = Query(...)):
             JOIN yrs y ON y.espn_player_id = f.espn_player_id
             ORDER BY f.box_ord NULLS LAST, f.draft_ord
         """, names, SEARCH_LIMIT)
-    players = [dict(r) for r in rows]
+        moves = {r["espn_player_id"]: r for r in await db.fetch(MOVES, names)}
+    players = [{**dict(r), "added": moves[r["espn_player_id"]]["added"] if r["espn_player_id"] in moves else 0}
+               for r in rows]
+    found = {p["espn_player_id"] for p in players}
+    only_moves = sorted((m for pid, m in moves.items() if pid not in found),
+                        key=lambda m: (m["first_move"], m["espn_player_id"]))
+    players += [{"espn_player_id": m["espn_player_id"], "player_name": m["player_name"],
+                 "position": m["position"] or "?", "appearances": 0, "drafted": 0,
+                 "seasons": m["seasons"], "added": m["added"]}
+                for m in only_moves[:SEARCH_LIMIT - len(players)]]
     if scores:
         # closest spelling first; sorted() keeps the best-game order among equal scores
         players = sorted(players, key=lambda p: -scores[p["player_name"]])[:FUZZY_LIMIT]
