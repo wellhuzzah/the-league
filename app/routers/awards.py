@@ -22,7 +22,8 @@ and lineups, by the rules the rest of the site uses.
              best lineup would have won, the one with the most left on the bench.
 
 An award is null when the season has no data for it. Equal values go to the earlier week, then the
-owner (luck: the Season page's order; draft: the earlier pick).
+owner (luck: the Season page's order; draft: the earlier pick; MVP: by player name, then position,
+then owner).
 """
 
 from collections import defaultdict
